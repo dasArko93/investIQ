@@ -23,6 +23,7 @@ require_auth()
 render_sidebar()
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
 def get_nifty100_tickers_local():
     import requests
     import io
@@ -99,6 +100,9 @@ st.write(
     "A unified portfolio view that combines holdings details, allocation insights, health metrics, and executive summary report generation."
 )
 
+if "holdings_uploader_key" not in st.session_state:
+    st.session_state["holdings_uploader_key"] = 0
+
 upload_tab1, upload_tab2, upload_tab3 = st.tabs(["📁 Upload File", "📋 Paste CSV (Mobile Friendly)", "☁️ Google Drive Sync"])
 
 with upload_tab1:
@@ -113,51 +117,63 @@ with upload_tab1:
         allow_multi = st.checkbox("Upload multiple files", value=False, help="Leave unchecked on mobile for higher stability")
 
     file_types = None if android_mode else ["csv", "xlsx", "xls", "txt"]
-    
+    uploader_idx = st.session_state["holdings_uploader_key"]
+
     if allow_multi:
         uploaded_files = st.file_uploader(
             "Select Holdings File(s) (.csv, .xlsx)",
             type=file_types,
             accept_multiple_files=True,
-            key="holdings_uploader_multi"
+            key=f"holdings_uploader_multi_{uploader_idx}"
         )
     else:
         single_file = st.file_uploader(
             "Select Holdings File (.csv, .xlsx)",
             type=file_types,
             accept_multiple_files=False,
-            key="holdings_uploader_single"
+            key=f"holdings_uploader_single_{uploader_idx}"
         )
         uploaded_files = [single_file] if single_file is not None else []
 
     if uploaded_files:
         total_uploaded = 0
         errors = []
-        for file in uploaded_files:
-            fname = getattr(file, "name", "file")
-            # If in android_mode, check extension safely
-            if android_mode and not fname.lower().endswith((".csv", ".xlsx", ".xls", ".txt")):
-                errors.append(f"Skipped '{fname}': Please upload a .csv or .xlsx file.")
-                continue
-            try:
-                rows = HoldingsService.upload(file)
-                if rows > 0:
-                    total_uploaded += rows
-                else:
-                    errors.append(f"'{fname}' was parsed but contained no valid holding rows. Ensure it matches standard Zerodha / broker format.")
-            except Exception as e:
-                errors.append(f"Failed to process {fname}: {e}")
+        with st.spinner("Processing holdings file(s)..."):
+            for file in uploaded_files:
+                fname = getattr(file, "name", "file")
+                # If in android_mode, check extension safely
+                if android_mode and not fname.lower().endswith((".csv", ".xlsx", ".xls", ".txt")):
+                    errors.append(f"Skipped '{fname}': Please upload a .csv or .xlsx file.")
+                    continue
+                try:
+                    rows = HoldingsService.upload(file)
+                    if rows > 0:
+                        total_uploaded += rows
+                    else:
+                        errors.append(f"'{fname}' was parsed but contained no valid holding rows. Ensure it matches standard Zerodha / broker format.")
+                except Exception as e:
+                    errors.append(f"Failed to process {fname}: {e}")
 
         if total_uploaded > 0:
-            st.success(f"Successfully uploaded {total_uploaded} holdings from {len(uploaded_files) - len(errors)} file(s)!")
+            st.session_state["holdings_upload_success"] = (
+                f"Successfully uploaded {total_uploaded} holdings from {len(uploaded_files) - len(errors)} file(s)!"
+            )
             try:
                 from services.google_drive_service import GoogleDriveService
                 if GoogleDriveService.is_configured():
-                    st.toast("☁️ Database snapshot automatically backed up to Google Drive (investiq_backup.db)", icon="☁️")
+                    st.session_state["holdings_upload_toast"] = "☁️ Database snapshot automatically backed up to Google Drive (investiq_backup.db)"
             except Exception:
                 pass
-        for err in errors:
-            st.error(err)
+        st.session_state["holdings_upload_errors"] = errors
+        st.session_state["holdings_uploader_key"] += 1
+        st.rerun()
+
+    if st.session_state.get("holdings_upload_success"):
+        st.success(st.session_state.pop("holdings_upload_success"))
+    if st.session_state.get("holdings_upload_toast"):
+        st.toast(st.session_state.pop("holdings_upload_toast"), icon="☁️")
+    for err in st.session_state.pop("holdings_upload_errors", []):
+        st.error(err)
 
 with upload_tab2:
     st.caption("📱 **Quick Paste for Mobile Devices:** Copy your CSV statement text from Google Drive, email, or a text viewer and paste it below.")

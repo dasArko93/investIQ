@@ -228,23 +228,34 @@ with tab_backup:
                 st.warning("⚠️ **No Service Account Key Found:** Upload your JSON key below or configure it in Streamlit Cloud Secrets.")
 
             # Direct Upload Option (Essential for Streamlit Cloud and quick setup)
+            if "gdrive_sa_uploader_key" not in st.session_state:
+                st.session_state["gdrive_sa_uploader_key"] = 0
             sa_upload = st.file_uploader(
                 "📤 Upload Service Account Key File (.json)",
                 type=["json"],
                 help="Upload your Google Cloud service account JSON key file directly.",
-                key="gdrive_sa_file_uploader_admin"
+                key=f"gdrive_sa_file_uploader_admin_{st.session_state['gdrive_sa_uploader_key']}"
             )
             if sa_upload is not None:
                 try:
                     content_str = sa_upload.getvalue().decode("utf-8")
                     ok, msg = GoogleDriveService.save_service_account_json(content_str)
                     if ok:
-                        st.success(f"✅ {msg}")
-                        st.rerun()
+                        st.session_state["gdrive_sa_upload_msg"] = f"✅ {msg}"
+                        st.session_state["gdrive_sa_upload_err"] = None
                     else:
-                        st.error(f"❌ {msg}")
+                        st.session_state["gdrive_sa_upload_err"] = f"❌ {msg}"
+                        st.session_state["gdrive_sa_upload_msg"] = None
                 except Exception as ex:
-                    st.error(f"Failed processing uploaded key: {ex}")
+                    st.session_state["gdrive_sa_upload_err"] = f"Failed processing uploaded key: {ex}"
+                    st.session_state["gdrive_sa_upload_msg"] = None
+                st.session_state["gdrive_sa_uploader_key"] += 1
+                st.rerun()
+
+            if st.session_state.get("gdrive_sa_upload_msg"):
+                st.success(st.session_state.pop("gdrive_sa_upload_msg"))
+            if st.session_state.get("gdrive_sa_upload_err"):
+                st.error(st.session_state.pop("gdrive_sa_upload_err"))
 
             col_fid, col_opts = st.columns([1.5, 1.5])
             with col_fid:

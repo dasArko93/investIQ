@@ -26,6 +26,7 @@ render_sidebar()
 # Helper Functions & Session State for Recommendations & Benchmarking
 # ─────────────────────────────────────────────────────────────────────────────
 
+@st.cache_data(ttl=3600, show_spinner=False)
 def fetch_nifty100_tickers():
     urls = [
         "https://archives.nseindia.com/content/indices/ind_nifty100list.csv",
@@ -199,6 +200,7 @@ for key, default in [
     ("scr_quality_enabled", False), ("scr_quality_val", 70.0),
     ("scr_sharpe_enabled", False), ("scr_sharpe_val", 1.2),
     ("balance_tuned", False), ("rules_reset_toast", False),
+    ("universe_uploader_key", 0), ("universe_upload_msg", None), ("universe_upload_error", None),
 ]:
     if key not in st.session_state:
         st.session_state[key] = default
@@ -262,18 +264,26 @@ with tab_explorer:
             key="universe_android_mode"
         )
         file_types = None if android_mode else ["csv", "xlsx", "xls", "txt"]
-        file = st.file_uploader("Upload Universe (.csv, .xlsx)", type=file_types, key="universe_file_uploader")
-        if file:
+        file = st.file_uploader(
+            "Upload Universe (.csv, .xlsx)",
+            type=file_types,
+            key=f"universe_file_uploader_{st.session_state.universe_uploader_key}"
+        )
+        if file is not None:
             fname = getattr(file, "name", "file")
             if android_mode and not fname.lower().endswith((".csv", ".xlsx", ".xls", ".txt")):
                 st.error(f"Skipped '{fname}': Please upload a .csv or .xlsx file.")
             else:
                 try:
-                    count = UniverseService.upload(file)
-                    st.success(f"✅ {count} stocks loaded successfully!")
-                    st.rerun()
+                    with st.spinner(f"Processing '{fname}'..."):
+                        count = UniverseService.upload(file)
+                    st.session_state["universe_upload_msg"] = f"✅ {count:,} stocks loaded successfully from `{fname}`!"
+                    st.session_state["universe_upload_error"] = None
                 except Exception as e:
-                    st.error(f"Failed to process universe file: {e}")
+                    st.session_state["universe_upload_error"] = f"Failed to process universe file '{fname}': {e}"
+                    st.session_state["universe_upload_msg"] = None
+                st.session_state["universe_uploader_key"] += 1
+                st.rerun()
 
     with upload_col2:
         st.caption("📱 **Quick Paste for Mobile Devices:** Copy your stock universe CSV text and paste it below.")
@@ -288,11 +298,18 @@ with tab_explorer:
                 st.warning("Please paste your CSV text before submitting.")
             else:
                 try:
-                    count = UniverseService.upload(pasted_universe.strip())
-                    st.success(f"✅ {count} stocks loaded successfully!")
+                    with st.spinner("Processing pasted universe..."):
+                        count = UniverseService.upload(pasted_universe.strip())
+                    st.session_state["universe_upload_msg"] = f"✅ {count:,} stocks loaded successfully!"
+                    st.session_state["universe_upload_error"] = None
                     st.rerun()
                 except Exception as e:
                     st.error(f"Failed to process pasted universe: {e}")
+
+    if st.session_state.get("universe_upload_msg"):
+        st.success(st.session_state.pop("universe_upload_msg"))
+    if st.session_state.get("universe_upload_error"):
+        st.error(st.session_state.pop("universe_upload_error"))
 
     st.divider()
 
@@ -423,10 +440,12 @@ with tab_explorer:
         else:
             st.dataframe(filtered_df, width='stretch', hide_index=True)
 
+            alt.data_transformers.disable_max_rows()
             col_chart_left, col_chart_right = st.columns(2)
             with col_chart_left:
                 if "QUALITY_SCORE" in filtered_df.columns:
-                    score_chart = alt.Chart(filtered_df).mark_bar(color="#6366f1").encode(
+                    score_df = filtered_df[["QUALITY_SCORE"]].dropna()
+                    score_chart = alt.Chart(score_df).mark_bar(color="#6366f1").encode(
                         x=alt.X("QUALITY_SCORE:Q", bin=alt.Bin(maxbins=20), title="Quality Score"),
                         y=alt.Y("count():Q", title="Stocks"),
                         tooltip=[alt.Tooltip("count():Q", title="Count")],
@@ -435,11 +454,13 @@ with tab_explorer:
 
             with col_chart_right:
                 if "PE Ratio" in filtered_df.columns and "ROCE" in filtered_df.columns:
-                    scatter = alt.Chart(filtered_df).mark_circle(size=80, opacity=0.7).encode(
+                    scatter_cols = [c for c in ["Name", "Ticker", "PE Ratio", "ROCE", "QUALITY_SCORE"] if c in filtered_df.columns]
+                    scatter_df = filtered_df[scatter_cols].dropna(subset=["PE Ratio", "ROCE"])
+                    scatter = alt.Chart(scatter_df).mark_circle(size=80, opacity=0.7).encode(
                         x=alt.X("PE Ratio:Q", title="PE Ratio"),
                         y=alt.Y("ROCE:Q", title="ROCE (%)"),
                         color=alt.Color("QUALITY_SCORE:Q", scale=alt.Scale(scheme="tealblues"), legend=alt.Legend(title="Quality Score")),
-                        tooltip=["Name", "Ticker", "PE Ratio", "ROCE", "QUALITY_SCORE"],
+                        tooltip=scatter_cols,
                     ).properties(title="ROCE vs PE Ratio", height=320)
                     st.altair_chart(scatter, width='stretch')
 
