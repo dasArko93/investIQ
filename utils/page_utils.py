@@ -41,28 +41,42 @@ def inject_global_css():
             border-right: 1px solid rgba(255, 255, 255, 0.5) !important;
         }
 
-        /* Sidebar collapse controls: hide on desktop for clean layout, keep toggle accessible on mobile */
-        @media (min-width: 769px) {
-            [data-testid="stSidebarCollapseButton"],
-            [data-testid="collapsedControl"] {
-                display: none !important;
-            }
+        /* Keep sidebar collapse/expand controls always visible and clearly styled on desktop & mobile */
+        [data-testid="stSidebarCollapseButton"],
+        [data-testid="stExpandSidebarButton"],
+        [data-testid="collapsedControl"] {
+            display: flex !important;
+            visibility: visible !important;
+            opacity: 1 !important;
+            z-index: 999999 !important;
         }
-        @media (max-width: 768px) {
-            [data-testid="collapsedControl"] {
-                display: flex !important;
-                visibility: visible !important;
-                z-index: 999999 !important;
-                background: rgba(255, 255, 255, 0.85) !important;
-                border-radius: 8px !important;
-                box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1) !important;
-            }
+        [data-testid="stSidebarCollapseButton"] button,
+        [data-testid="stExpandSidebarButton"] button,
+        [data-testid="collapsedControl"] button {
+            background: rgba(255, 255, 255, 0.82) !important;
+            border: 1px solid rgba(99, 102, 241, 0.3) !important;
+            border-radius: 10px !important;
+            color: #0f172a !important;
+            box-shadow: 0 2px 10px rgba(31, 38, 135, 0.08) !important;
+            transition: all 0.2s ease !important;
+        }
+        [data-testid="stSidebarCollapseButton"] button:hover,
+        [data-testid="stExpandSidebarButton"] button:hover,
+        [data-testid="collapsedControl"] button:hover {
+            background: #ffffff !important;
+            border-color: #6366f1 !important;
+            box-shadow: 0 4px 14px rgba(99, 102, 241, 0.22) !important;
         }
 
-        /* Sidebar Text Colors */
-        [data-testid="stSidebar"] * {
+        /* Sidebar Text Colors (preserve Streamlit Material icon font!) */
+        [data-testid="stSidebar"] *:not([data-testid="stIconMaterial"]):not(.material-symbols-rounded) {
             color: #000000 !important;
             font-family: 'Plus Jakarta Sans', 'Inter', sans-serif !important;
+        }
+        [data-testid="stIconMaterial"],
+        .material-symbols-rounded {
+            font-family: "Material Symbols Rounded", "Material Icons", sans-serif !important;
+            color: #0f172a !important;
         }
 
         [data-testid="stSidebar"] a {
@@ -192,6 +206,18 @@ def inject_global_css():
         div[data-testid="stMetric"] [data-testid="stMetricValue"] {
             color: #000000 !important;
             font-weight: 700 !important;
+            font-size: clamp(1.25rem, 1.8vw, 1.7rem) !important;
+            line-height: 1.25 !important;
+            overflow: visible !important;
+            text-overflow: unset !important;
+            white-space: normal !important;
+            word-break: break-word !important;
+        }
+
+        div[data-testid="stMetric"] [data-testid="stMetricValue"] > div {
+            overflow: visible !important;
+            text-overflow: unset !important;
+            white-space: normal !important;
         }
 
         /* Dataframe background transparency */
@@ -360,6 +386,9 @@ def render_sidebar():
             
             # Holdings Page Link placed under Home
             st.page_link("pages/1_holding.py", label="holding", icon="💼")
+
+            # Sector to Stock Funnel placed right after holding
+            st.page_link("pages/8_Sector_to_Stock_Funnel.py", label="Sector to Stock Funnel", icon="🔻")
             
             st.divider()
             

@@ -8,6 +8,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from services.dashboard_service import DashboardService
+from services.diversification_benchmark_service import DiversificationBenchmarkService
 from services.health_service import HealthService
 from services.recommendation_service import RecommendationService
 from services.price_history_service import PriceHistoryService
@@ -59,10 +60,23 @@ def inject_dashboard_css():
             border-right: 1px solid rgba(255, 255, 255, 0.5) !important;
         }
 
-        /* Hide collapse/expand sidebar controls */
+        /* Keep collapse/expand sidebar controls always visible and styled */
         [data-testid="stSidebarCollapseButton"],
+        [data-testid="stExpandSidebarButton"],
         [data-testid="collapsedControl"] {
-            display: none !important;
+            display: flex !important;
+            visibility: visible !important;
+            opacity: 1 !important;
+            z-index: 999999 !important;
+        }
+        [data-testid="stSidebarCollapseButton"] button,
+        [data-testid="stExpandSidebarButton"] button,
+        [data-testid="collapsedControl"] button {
+            background: rgba(255, 255, 255, 0.82) !important;
+            border: 1px solid rgba(99, 102, 241, 0.3) !important;
+            border-radius: 10px !important;
+            color: #0f172a !important;
+            box-shadow: 0 2px 10px rgba(31, 38, 135, 0.08) !important;
         }
 
         [data-testid="stSidebar"] * {
@@ -567,96 +581,84 @@ def historical_trend_figure(view_mode="All Uploads"):
     return fig
 
 
-def allocation_figure(merged):
-    universe_df = load_universe()
-    
-    if merged.empty or "Sub-Sector" not in merged:
-        labels = ["Equity", "Debt", "Cash", "Gold"]
-        port_values = [0.812, 0.103, 0.061, 0.024]
-        bench_values = [0.70, 0.15, 0.10, 0.05]
-        labels_all = labels
+def allocation_figure(bench_analysis):
+    comparison_df = bench_analysis["comparison_df"]
+    if comparison_df.empty:
+        labels_all = ["Financials", "Pharma", "Consumer Staples", "Industrials", "Nifty BeES", "Nifty Gold"]
+        bench_values = [30, 10, 10, 10, 10, 10]
+        port_values = [0] * len(labels_all)
     else:
-        # Get top 5 sectors from portfolio
-        sector = merged.groupby("Sub-Sector")["Current Value Rs"].sum().sort_values(ascending=False)
-        labels = sector.index[:5].tolist()
-        values = sector.iloc[:5].tolist()
-        
-        port_total_all = merged["Current Value Rs"].sum()
-        if port_total_all > 0:
-            port_values = [v / port_total_all for v in values]
-        else:
-            port_values = [0.0 for _ in values]
-        port_values.append(max(0.0, 1.0 - sum(port_values)))
-        
-        labels_all = labels + ["Others"]
-        
-        # Calculate benchmark sector weights from universe database
-        if not universe_df.empty and "Sub-Sector" in universe_df.columns and "Market Cap" in universe_df.columns:
-            univ_sectors = universe_df.groupby("Sub-Sector")["Market Cap"].sum()
-            univ_total = univ_sectors.sum()
-            
-            bench_values = []
-            for label in labels:
-                val = univ_sectors.get(label, 0.0)
-                bench_values.append(val / univ_total if univ_total > 0 else 0.0)
-            
-            bench_total_top = sum(bench_values)
-            bench_values.append(max(0.0, 1.0 - bench_total_top))
-        else:
-            # Fallback benchmark
-            bench_values = [0.25, 0.20, 0.15, 0.10, 0.10, 0.20]
+        labels_all = comparison_df["Category / Sector"].tolist()
+        bench_values = comparison_df["Target %"].tolist()
+        port_values = comparison_df["Current %"].tolist()
 
-    # Create double donut chart for comparison
+    palette = [
+        "#2563eb", "#10b981", "#8b5cf6", "#f59e0b", "#06b6d4",
+        "#ec4899", "#6366f1", "#14b8a6", "#eab308", "#64748b",
+        "#f97316", "#84cc16", "#a855f7", "#94a3b8",
+    ]
+    colors = [palette[i % len(palette)] for i in range(len(labels_all))]
+
+    # Create double donut chart: Outer = Target Benchmark, Inner = Current Portfolio
     fig = go.Figure()
-    
-    # Outer Donut: Nifty 100 Benchmark
+
+    # Outer Donut: Target Benchmark
     fig.add_trace(
         go.Pie(
             labels=labels_all,
             values=bench_values,
             hole=0.72,
-            domain=dict(x=[0, 1], y=[0, 1]),
-            marker=dict(colors=["#2563eb", "#20d3c2", "#8b5cf6", "#facc15", "#38bdf8", "#64748b"]),
+            domain=dict(x=[0, 0.72], y=[0, 1]),
+            marker=dict(colors=colors),
             textinfo="none",
-            name="Nifty 100",
-            hovertemplate="<b>Benchmark (Nifty 100)</b><br>%{label}: %{percent:.1%}<extra></extra>"
+            sort=False,
+            name="Target Benchmark",
+            hovertemplate="<b>Target Benchmark</b><br>%{label}: %{value:.1f}%<extra></extra>",
         )
     )
-    
-    # Inner Donut: Portfolio
+
+    # Inner Donut: Current Portfolio
     fig.add_trace(
         go.Pie(
             labels=labels_all,
             values=port_values,
-            hole=0.46,
-            domain=dict(x=[0.18, 0.82], y=[0.18, 0.82]),
-            marker=dict(colors=["#2563eb", "#20d3c2", "#8b5cf6", "#facc15", "#38bdf8", "#64748b"]),
+            hole=0.45,
+            domain=dict(x=[0.13, 0.59], y=[0.18, 0.82]),
+            marker=dict(colors=colors),
             textinfo="none",
+            sort=False,
             name="My Portfolio",
-            hovertemplate="<b>My Portfolio</b><br>%{label}: %{percent:.1%}<extra></extra>"
+            hovertemplate="<b>My Portfolio</b><br>%{label}: %{value:.1f}%<extra></extra>",
         )
     )
-    
+
     fig.update_layout(
-        height=320,
+        height=330,
         margin=dict(l=8, r=8, t=18, b=12),
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
-        font=dict(color="#000000", size=12),
+        font=dict(color="#000000", size=11),
         showlegend=True,
-        legend=dict(x=0.75, y=0.5, font=dict(color="#000000")),
+        legend=dict(x=0.74, y=0.5, font=dict(color="#000000", size=11)),
         annotations=[
-            dict(text="Inner: Port<br>Outer: Index", x=0.5, y=0.5, showarrow=False, font=dict(size=11, color="#000000"))
-        ]
+            dict(
+                text=f"Inner: Current<br>Outer: Target<br><b>{bench_analysis['alignment_score']:.0f}% Match</b>",
+                x=0.36,
+                y=0.5,
+                showarrow=False,
+                font=dict(size=10, color="#000000"),
+            )
+        ],
     )
     return fig
 
 
-def health_figure(score):
-    values = [85, 88, 75, 90, 80, 72]
+def health_figure(score, diversification_alignment=None):
+    div_val = round(diversification_alignment, 1) if diversification_alignment is not None else (min(100, score + 5) if score else 85)
+    values = [div_val, 88, 75, 90, 80, 72]
     labels = ["Diversification", "Quality", "Momentum", "Liquidity", "Risk", "Valuation"]
     if score:
-        values = [min(100, score + 5), min(100, score + 8), max(0, score - 5), min(100, score + 10), score, max(0, score - 8)]
+        values = [div_val, min(100, score + 8), max(0, score - 5), min(100, score + 10), score, max(0, score - 8)]
 
     # Benchmark average health scores (highly diversified, highly liquid, moderate valuation/risk)
     bench_values = [90, 70, 75, 95, 65, 50]
@@ -739,9 +741,30 @@ def render_investiq_dashboard():
     display_portfolio = portfolio_for_display(portfolio)
     summary = DashboardService.summary(display_portfolio)
 
+    bench_analysis = DiversificationBenchmarkService.analyze_portfolio(portfolio, merged, universe)
     avg_quality = merged["QUALITY_SCORE"].fillna(0).mean() if not merged.empty else 78
     sector_count = merged["Sub-Sector"].nunique() if not merged.empty else 6
-    health = HealthService.evaluate(portfolio, avg_quality, sector_count) if not portfolio.empty else 87
+    health_parts = HealthService.breakdown(
+        portfolio,
+        avg_quality,
+        sector_count,
+        diversification_alignment=bench_analysis["alignment_score"],
+        hedge_score=bench_analysis["hedge_score"],
+    ) if not portfolio.empty else {
+        "total": 0.0,
+        "benchmark_alignment": 0.0,
+        "holdings_breadth": 0.0,
+        "concentration": 0.0,
+        "quality": 0.0,
+        "hedge_buffer": 0.0,
+    }
+    health = health_parts["total"]
+    health_rating = (
+        "Excellent" if health >= 80 else
+        "Good" if health >= 60 else
+        "Fair" if health >= 40 else
+        "Needs Rebalancing"
+    )
     total_return = summary["return_pct"]
 
     # Determine greeting based on Indian Standard Time (IST, UTC+5:30)
@@ -787,92 +810,40 @@ def render_investiq_dashboard():
     c1.metric("Portfolio Value", money(summary["current"]), f"Invested {money(summary['invested'])}")
     c2.metric("Total Returns", money(summary["pnl"]), percent(total_return))
     with c3:
-        st.metric("Portfolio Health", f"{health}/100", "Very Good")
+        st.metric("Portfolio Health", f"{health}/100", health_rating)
         with st.popover("❓ How is this calculated?"):
-            st.markdown("""
-            ### 📊 Portfolio Health Calculation
-            The health score is computed out of **100 points** based on the following rules:
-            
-            1. **Diversification (Max 25 pts):**
-               - `min(number_of_holdings * 2, 25)`
-            2. **Concentration Control (Max 25 pts):**
-               - **25 points** if no single stock exceeds `25%` weight.
-               - **10 points** if any stock exceeds `25%` weight (concentration penalty).
-            3. **Sector Diversity (Max 20 pts):**
-               - `min(unique_sectors * 2, 20)`
-            4. **Average Quality (Max 20 pts):**
-               - `(average_portfolio_quality / 100) * 20`
-            5. **Cash Buffer (Fixed 10 pts):**
-               - Fixed 10 points for liquidity buffer.
-            
+            st.markdown(f"""
+            ### 📊 Portfolio Health Calculation (Benchmark-Driven)
+            Your health score (**{health:.1f} / 100**) directly reflects your custom **Diversification Benchmark** (Sectors + L/M/S + Hedge):
+
+            | Component | Your Score | Max |
+            |---|---|---|
+            | **1. Diversification Benchmark Alignment** *(Sector + L/M/S match: {bench_analysis['alignment_score']:.1f}%)* | **{health_parts['benchmark_alignment']:.1f}** | 35 |
+            | **2. Holdings Breadth** *(10+ stocks = full score)* | **{health_parts['holdings_breadth']:.1f}** | 15 |
+            | **3. Concentration Control** *(no single stock > 25%)* | **{health_parts['concentration']:.1f}** | 20 |
+            | **4. Fundamental Quality** *(avg quality: {avg_quality:.1f}/100)* | **{health_parts['quality']:.1f}** | 20 |
+            | **5. Hedge / Gold Buffer** *(vs target hedge %)* | **{health_parts['hedge_buffer']:.1f}** | 10 |
+
             ---
             ### 🎯 Score Ranges
-            
-            | Score | Rating |
-            |---|---|
-            | **80 – 100** | 🟢 Excellent |
-            | **60 – 79** | 🟡 Good |
-            | **40 – 59** | 🟠 Fair |
-            | **0 – 39** | 🔴 Poor |
-            
-            ---
-            ### 🚀 How to Improve Your Score
-            
-            1. **Hold 13+ stocks** — each stock adds 2 pts (max 25).
-            2. **Keep top holding ≤ 25% weight** — exceeding this loses 15 pts.
-            3. **Spread across 10+ sectors** — each sector adds 2 pts (max 20).
-            4. **Pick higher quality stocks** — replace low-quality holdings with fundamentally strong ones.
-            
-            ---
-            ### 💡 Concrete Examples
-            
-            #### Example 1: Well-Diversified Portfolio
-            - **Holdings:** 8 stocks (largest weight is 18%)
-            - **Sectors:** 5 unique sub-sectors
-            - **Avg Quality:** 75.0 / 100
-            - **Calculation:**
-              - *Diversification:* 8 × 2 = 16 pts
-              - *Concentration:* 25 pts (no stock exceeds 25%)
-              - *Sector Diversity:* 5 × 2 = 10 pts
-              - *Quality Score:* (75 / 100) × 20 = 15 pts
-              - *Cash Buffer:* 10 pts (fixed)
-              - **Total Health Score:** 16 + 25 + 10 + 15 + 10 = **76.00** 🟡
-            
-            #### Example 2: Concentrated Portfolio
-            - **Holdings:** 3 stocks (largest weight is 45%)
-            - **Sectors:** 2 unique sub-sectors
-            - **Avg Quality:** 85.0 / 100
-            - **Calculation:**
-              - *Diversification:* 3 × 2 = 6 pts
-              - *Concentration:* 10 pts (penalty applied as weight is 45% > 25%)
-              - *Sector Diversity:* 2 × 2 = 4 pts
-              - *Quality Score:* (85 / 100) × 20 = 17 pts
-              - *Cash Buffer:* 10 pts (fixed)
-              - **Total Health Score:** 6 + 10 + 4 + 17 + 10 = **47.00** 🟠
-            
-            #### Example 3: Ideal Portfolio
-            - **Holdings:** 15 stocks (largest weight is 12%)
-            - **Sectors:** 10 unique sub-sectors
-            - **Avg Quality:** 80.0 / 100
-            - **Calculation:**
-              - *Diversification:* 15 × 2 = 30 → capped at 25 pts
-              - *Concentration:* 25 pts (no stock exceeds 25%)
-              - *Sector Diversity:* 10 × 2 = 20 pts
-              - *Quality Score:* (80 / 100) × 20 = 16 pts
-              - *Cash Buffer:* 10 pts (fixed)
-              - **Total Health Score:** 25 + 25 + 20 + 16 + 10 = **96.00** 🟢
+            - **80 – 100:** 🟢 Excellent
+            - **60 – 79:** 🟡 Good
+            - **40 – 59:** 🟠 Fair
+            - **0 – 39:** 🔴 Needs Rebalancing
+
+            *Customize your target sector and L/M/S weights anytime under **🔻 Sector to Stock Funnel → ⚙️ Edit Benchmark & Guardrails**.*
             """)
 
     # Top small charts: show titles only (no surrounding panels)
     top_middle, top_right = st.columns([1, 1])
     with top_middle:
-        st.markdown('<div style="margin-bottom:8px;"><div class="iq-panel-title">Asset Allocation</div></div>', unsafe_allow_html=True)
-        st.plotly_chart(allocation_figure(merged), width='stretch', config={"displayModeBar": True})
-        st.page_link("pages/1_holding.py", label="View full allocation ->")
+        st.markdown('<div style="margin-bottom:8px;"><div class="iq-panel-title">Portfolio Diversification (Current vs Target Benchmark)</div></div>', unsafe_allow_html=True)
+        st.plotly_chart(allocation_figure(bench_analysis), width='stretch', config={"displayModeBar": True})
+        st.page_link("pages/8_Sector_to_Stock_Funnel.py", label="Open Sector to Stock Funnel ->")
     with top_right:
         st.markdown('<div style="margin-bottom:8px;"><div class="iq-panel-title">Portfolio Health</div></div>', unsafe_allow_html=True)
-        st.plotly_chart(health_figure(health), width='stretch', config={"displayModeBar": True})
-        st.page_link("pages/1_holding.py", label="View detailed analysis ->")
+        st.plotly_chart(health_figure(health, diversification_alignment=bench_analysis["alignment_score"]), width='stretch', config={"displayModeBar": True})
+        st.page_link("pages/8_Sector_to_Stock_Funnel.py", label="View funnel & guardrail audit ->")
 
     # Main performance chart below the small panels: show title only, make chart interactive
     from services.holdings_service import HoldingsService
@@ -913,29 +884,27 @@ def render_investiq_dashboard():
         body += '<div style="overflow:auto;flex:1;padding-right:6px;">' + render_rows(holdings_items) + '</div>'
         st.markdown('<div class="iq-panel" style="height:360px;display:flex;flex-direction:column;">' + body + '</div>', unsafe_allow_html=True)
 
-    if not merged.empty and "Sub-Sector" in merged:
-        sector_rows = merged.groupby("Sub-Sector")["Current Value Rs"].sum().sort_values(ascending=False).head(5)
-        sector_total = sector_rows.sum()
-        sector_items = [
-            {
-                "name": name,
-                "meta": '<div style="height:5px;background:#1f2937;border-radius:999px;margin-top:6px;"><div style="height:5px;background:#2563eb;border-radius:999px;width:{:.0f}%"></div></div>'.format(
-                    (value / sector_total * 100) if sector_total else 0
+    comp_df = bench_analysis["comparison_df"]
+    if not comp_df.empty:
+        sector_items = []
+        for _, r in comp_df.iterrows():
+            cur_p = float(r["Current %"])
+            tgt_p = float(r["Target %"])
+            diff_p = float(r["Diff %"])
+            bar_color = "#16a34a" if abs(diff_p) <= 2.0 else ("#f59e0b" if diff_p > 2.0 else "#dc2626")
+            bar_w = min(100.0, (cur_p / max(tgt_p, 1.0)) * 100.0) if tgt_p > 0 else min(100.0, cur_p * 3.0)
+            sector_items.append({
+                "name": f"{r['Category / Sector']} (Target {tgt_p:.0f}%)",
+                "meta": (
+                    f'<div style="height:5px;background:rgba(15,23,42,0.12);border-radius:999px;margin-top:6px;">'
+                    f'<div style="height:5px;background:{bar_color};border-radius:999px;width:{bar_w:.0f}%"></div></div>'
                 ),
-                "value": f"{(value / sector_total * 100) if sector_total else 0:.1f}%",
-            }
-            for name, value in sector_rows.items()
-        ]
+                "value": f"{cur_p:.1f}% ({diff_p:+.1f}%)",
+            })
     else:
-        sector_items = [
-            {"name": "Financial Services", "meta": '<div style="height:5px;background:#1f2937;border-radius:999px;"><div style="height:5px;background:#2563eb;border-radius:999px;width:72%"></div></div>', "value": "28.5%"},
-            {"name": "Information Technology", "meta": '<div style="height:5px;background:#1f2937;border-radius:999px;"><div style="height:5px;background:#20d3c2;border-radius:999px;width:55%"></div></div>', "value": "19.3%"},
-            {"name": "Consumer Goods", "meta": '<div style="height:5px;background:#1f2937;border-radius:999px;"><div style="height:5px;background:#8b5cf6;border-radius:999px;width:44%"></div></div>', "value": "15.6%"},
-            {"name": "Automobile", "meta": '<div style="height:5px;background:#1f2937;border-radius:999px;"><div style="height:5px;background:#f59e0b;border-radius:999px;width:34%"></div></div>', "value": "12.2%"},
-            {"name": "Energy", "meta": '<div style="height:5px;background:#1f2937;border-radius:999px;"><div style="height:5px;background:#facc15;border-radius:999px;width:28%"></div></div>', "value": "8.7%"},
-        ]
+        sector_items = []
     with sector_col:
-        body = '<div class="iq-panel-title">Sector Allocation</div>'
+        body = '<div class="iq-panel-title">Diversification vs Target</div>'
         body += '<div style="overflow:auto;flex:1;padding-right:6px;">' + render_rows(sector_items) + '</div>'
         st.markdown('<div class="iq-panel" style="height:360px;display:flex;flex-direction:column;">' + body + '</div>', unsafe_allow_html=True)
 

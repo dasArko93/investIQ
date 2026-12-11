@@ -1,4 +1,3 @@
-from database.db import engine
-from database.models import Base
-
-Base.metadata.create_all(bind=engine)
+# Database package marker.
+# Engine and table initialization live in database.db and database.init_db
+# to avoid circular/hot-reload import races under Streamlit.
