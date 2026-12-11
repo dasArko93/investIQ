@@ -20,10 +20,6 @@ class UniverseService:
     def upload(file):
         from database.db import engine
         from database.models import StockMaster
-        
-        # Drop and recreate stock_master table to ensure new column structure is applied
-        StockMaster.__table__.drop(bind=engine, checkfirst=True)
-        StockMaster.__table__.create(bind=engine, checkfirst=True)
 
         df = QualityScoreEngine.calculate(read_table(file))
         df["Ticker"] = df["Ticker"].astype(str).str.strip().str.upper()
@@ -75,6 +71,9 @@ class UniverseService:
                 )
             )
 
+        # Drop and recreate stock_master table only after the file has been parsed successfully
+        StockMaster.__table__.drop(bind=engine, checkfirst=True)
+        StockMaster.__table__.create(bind=engine, checkfirst=True)
         StockRepository.replace_all(records)
         return len(records)
 
