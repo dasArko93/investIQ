@@ -7,6 +7,7 @@ import pandas as pd
 import streamlit as st
 import plotly.express as px
 
+from services.diversification_benchmark_service import DiversificationBenchmarkService
 from services.health_service import HealthService
 from services.holdings_service import HoldingsService
 from services.recommendation_service import RecommendationService
@@ -288,9 +289,17 @@ else:
     
     avg_weight = holdings["Portfolio Weight %"].mean()
     
+    bench_analysis = DiversificationBenchmarkService.analyze_portfolio(holdings, merged, universe)
     avg_quality = merged["QUALITY_SCORE"].fillna(0).mean() if not merged.empty else 0.0
     sector_count = merged["Sub-Sector"].nunique() if not merged.empty else 0
-    health = HealthService.evaluate(holdings, avg_quality, sector_count)
+    health_parts = HealthService.breakdown(
+        holdings,
+        avg_quality,
+        sector_count,
+        diversification_alignment=bench_analysis["alignment_score"],
+        hedge_score=bench_analysis["hedge_score"],
+    )
+    health = health_parts["total"]
     
     if not merged.empty and "Sub-Sector" in merged.columns:
         mode_values = merged["Sub-Sector"].dropna().mode()
@@ -324,14 +333,16 @@ else:
             elif max_sec_w >= 25:
                 warnings.append(f"Sector Concentration is MODERATE. '{max_sec_name}' represents {max_sec_w:.1f}% of your portfolio.")
 
-    # 2. Render KPI Summary Cards
-    metric_col1, metric_col2, metric_col3, metric_col4, metric_col5, metric_col6 = st.columns(6)
-    metric_col1.metric("Invested Value", f"₹{total_invested:,.2f}")
-    metric_col2.metric("Current Value", f"₹{total_current:,.2f}")
-    metric_col3.metric("Total P&L", f"₹{total_pnl:,.2f}", delta=f"{pnl_pct:+.2f}%")
-    metric_col4.metric("Day's P&L", f"₹{total_day_pnl:,.2f}", delta=f"{avg_day_pnl_pct:+.2f}%")
-    metric_col5.metric("Health Score", f"{health:.1f}/100")
-    metric_col6.metric("Avg Stock Quality", f"{avg_quality:.1f}/100")
+    # 2. Render KPI Summary Cards (2 rows of 3 so large currency figures never truncate)
+    kpi_row1_col1, kpi_row1_col2, kpi_row1_col3 = st.columns(3)
+    kpi_row1_col1.metric("Invested Value", f"₹{total_invested:,.2f}")
+    kpi_row1_col2.metric("Current Value", f"₹{total_current:,.2f}")
+    kpi_row1_col3.metric("Total P&L", f"₹{total_pnl:,.2f}", delta=f"{pnl_pct:+.2f}%")
+
+    kpi_row2_col1, kpi_row2_col2, kpi_row2_col3 = st.columns(3)
+    kpi_row2_col1.metric("Day's P&L", f"₹{total_day_pnl:,.2f}", delta=f"{avg_day_pnl_pct:+.2f}%")
+    kpi_row2_col2.metric("Health Score", f"{health:.1f}/100", delta=f"{bench_analysis['alignment_score']:.0f}% Bench Match")
+    kpi_row2_col3.metric("Avg Stock Quality", f"{avg_quality:.1f}/100")
 
     # --- BENCHMARK METRICS SECTION (AS REQUESTED) ---
     st.write("")
@@ -618,13 +629,23 @@ else:
             st.info("Quality metrics comparison requires sector details from the stock universe database.")
 
     st.write("")
+    funnel_c1, funnel_c2 = st.columns([3.2, 1.3])
+    with funnel_c1:
+        st.info(
+            f"🔻 **Strategy, Diversification & Risk Guardrails** — Alignment: **{bench_analysis['alignment_score']:.1f}/100** "
+            f"(Sector {bench_analysis['sector_alignment_score']:.0f}% · Cap L/M/S {bench_analysis['cap_alignment_score']:.0f}%). "
+            "Use **Sector to Stock Funnel** to edit target weights, audit 4-gate quality, check guardrails, and simulate fresh cash."
+        )
+    with funnel_c2:
+        st.write("")
+        st.page_link("pages/8_Sector_to_Stock_Funnel.py", label="🔻 Open Sector to Stock Funnel →", width="stretch")
+
     st.divider()
 
-    # 3. Interactive Report Tabs
-    tab_overview, tab_allocation, tab_health, tab_export = st.tabs([
-        "📈 Overview",
-        "⚖️ Allocation & Risk",
-        "🔍 Fundamentals Audit & Health",
+    # 3. Streamlined Interactive Report Tabs (zero overlap with Sector to Stock Funnel)
+    tab_overview, tab_analytics, tab_export = st.tabs([
+        "📈 Overview & History",
+        "📊 P&L & Quality Analytics",
         "📥 Export PDF Report"
     ])
 
@@ -798,170 +819,10 @@ else:
                 }
             )
 
-    # --- Tab 2: Allocation & Risk ---
-    with tab_allocation:
-        st.subheader("Concentration Check & Diversification Gaps")
-        if warnings:
-            for w in warnings:
-                st.warning(w)
-        else:
-            st.success("✅ Concentration Risk: All stocks represent <20% and all sectors represent <40% of the portfolio. Good diversification!")
+    # --- Tab 2: P&L & Quality Analytics ---
+    with tab_analytics:
+        st.subheader("📊 P&L Contributors & Valuation vs Quality")
 
-        st.subheader("Asset & Sector Group Allocations")
-        alloc_mode = st.radio(
-            "Group Allocation By:", 
-            ["Asset Class", "Broker Sector", "Universe Sector (Requires Stock Screener Data)"], 
-            horizontal=True
-        )
-        
-        if alloc_mode == "Asset Class":
-            asset_alloc = (
-                holdings.groupby("Asset Class")["Current Value Rs"]
-                .sum()
-                .reset_index()
-                .sort_values("Current Value Rs", ascending=False)
-            )
-            asset_alloc["Allocation %"] = asset_alloc["Current Value Rs"] / total_current * 100
-            
-            asset_chart = alt.Chart(asset_alloc).mark_bar().encode(
-                x=alt.X("Allocation %:Q", title="Allocation (%)"),
-                y=alt.Y("Asset Class:N", sort="-x", title="Asset Class"),
-                color=alt.Color("Asset Class:N", scale=alt.Scale(scheme="category10"), legend=None),
-                tooltip=[
-                    "Asset Class", 
-                    alt.Tooltip("Allocation %", format=".2f"), 
-                    alt.Tooltip("Current Value Rs", format=",.0f", title="Value (₹)")
-                ]
-            ).properties(height=240, title="Allocation by Asset Class")
-            
-            st.altair_chart(asset_chart, width='stretch')
-            st.markdown("### Allocation Details")
-            st.dataframe(
-                asset_alloc.rename(columns={"Current Value Rs": "Current Value", "Allocation %": "Allocation %"}),
-                width='stretch',
-                hide_index=True,
-                column_config={
-                    "Current Value": st.column_config.NumberColumn("Current Value (₹)", format="₹%,.2f"),
-                    "Allocation %": st.column_config.NumberColumn("Allocation (%)", format="%.2f%%")
-                }
-            )
-            
-        elif alloc_mode == "Broker Sector":
-            broker_alloc = (
-                holdings.groupby("Broker Sector")["Current Value Rs"]
-                .sum()
-                .reset_index()
-                .sort_values("Current Value Rs", ascending=False)
-            )
-            broker_alloc["Allocation %"] = broker_alloc["Current Value Rs"] / total_current * 100
-            
-            broker_chart = alt.Chart(broker_alloc).mark_bar().encode(
-                x=alt.X("Allocation %:Q", title="Allocation (%)"),
-                y=alt.Y("Broker Sector:N", sort="-x", title="Sector"),
-                color=alt.Color("Broker Sector:N", scale=alt.Scale(scheme="tealblues"), legend=None),
-                tooltip=[
-                    "Broker Sector", 
-                    alt.Tooltip("Allocation %", format=".2f"), 
-                    alt.Tooltip("Current Value Rs", format=",.0f", title="Value (₹)")
-                ]
-            ).properties(height=350, title="Allocation by Broker Sector")
-            
-            st.altair_chart(broker_chart, width='stretch')
-            st.markdown("### Allocation Details")
-            st.dataframe(
-                broker_alloc.rename(columns={"Current Value Rs": "Current Value", "Allocation %": "Allocation %"}),
-                width='stretch',
-                hide_index=True,
-                column_config={
-                    "Current Value": st.column_config.NumberColumn("Current Value (₹)", format="₹%,.2f"),
-                    "Allocation %": st.column_config.NumberColumn("Allocation (%)", format="%.2f%%")
-                }
-            )
-            
-        else: # Universe Sector
-            if require_data(merged, "Upload universe data in Stock Screener to enable allocation analytics."):
-                merged["Sector"] = merged["Sub-Sector"].fillna("Unknown")
-                merged["Current Value Rs"] = merged["Current Value Rs"].astype(float)
-
-                allocation = (
-                    merged.groupby("Sector", dropna=False)["Current Value Rs"]
-                    .sum()
-                    .reset_index()
-                    .sort_values("Current Value Rs", ascending=False)
-                )
-                allocation["Allocation %"] = allocation["Current Value Rs"] / total_current * 100
-
-                allocation_chart = alt.Chart(allocation).mark_bar().encode(
-                    x=alt.X("Allocation %:Q", title="Allocation (%)"),
-                    y=alt.Y("Sector:N", sort="-x"),
-                    tooltip=[
-                        "Sector",
-                        alt.Tooltip("Allocation %", format=".2f"),
-                        alt.Tooltip("Current Value Rs", format=",.0f"),
-                    ],
-                ).properties(height=350, title="Sector Allocation (Universe)")
-
-                allocation_table = allocation.rename(
-                    columns={"Current Value Rs": "Current Value", "Allocation %": "Allocation %"}
-                )
-
-                st.altair_chart(allocation_chart, width='stretch')
-                st.markdown("### Allocation Details")
-                st.dataframe(
-                    allocation_table, 
-                    width='stretch',
-                    hide_index=True,
-                    column_config={
-                        "Current Value": st.column_config.NumberColumn("Current Value (₹)", format="₹%,.2f"),
-                        "Allocation %": st.column_config.NumberColumn("Allocation (%)", format="%.2f%%")
-                    }
-                )
-
-                st.markdown("### Portfolio Gaps (Sector Coverage)")
-                universe = load_universe()
-                if not universe.empty:
-                    all_sectors = set(universe["Sub-Sector"].dropna().unique())
-                    have_sectors = set(merged["Sub-Sector"].dropna().unique())
-                    missing_sectors = sorted(list(all_sectors - have_sectors))
-                    have_sectors_sorted = sorted(list(have_sectors))
-
-                    have_html = "".join([
-                        f'<span style="background: rgba(72, 214, 109, 0.12); color: #48d66d; border: 1px solid rgba(72, 214, 109, 0.3); border-radius: 4px; padding: 6px 12px; margin: 4px; display: inline-block; font-size: 0.85rem; font-weight: 500;">{s}</span>'
-                        for s in have_sectors_sorted
-                    ])
-                    if not have_html:
-                        have_html = '<span style="color: #94a3b8; font-size: 0.85rem; font-style: italic;">No sectors currently held.</span>'
-
-                    missing_html = "".join([
-                        f'<span style="background: rgba(239, 68, 68, 0.12); color: #ef4444; border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 4px; padding: 6px 12px; margin: 4px; display: inline-block; font-size: 0.85rem; font-weight: 500;">{s}</span>'
-                        for s in missing_sectors
-                    ])
-                    if not missing_html:
-                        missing_html = '<span style="background: rgba(72, 214, 109, 0.12); color: #48d66d; border: 1px solid rgba(72, 214, 109, 0.3); border-radius: 4px; padding: 6px 12px; margin: 4px; display: inline-block; font-size: 0.85rem; font-weight: 500;">✓ Fully Diversified</span>'
-
-                    gaps_layout = f"""
-                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-top: 15px; margin-bottom: 25px;">
-                        <div style="background: rgba(255, 255, 255, 0.45); border: 1px solid rgba(255, 255, 255, 0.5); border-radius: 8px; padding: 18px; min-height: 120px;">
-                            <div style="font-weight: 700; color: #16a34a; margin-bottom: 12px; font-size: 0.95rem; display: flex; align-items: center;">
-                                <span style="margin-right: 8px;">🟢</span> Sectors in Portfolio ({len(have_sectors_sorted)})
-                            </div>
-                            <div style="display: flex; flex-wrap: wrap; gap: 4px;">
-                                {have_html}
-                            </div>
-                        </div>
-                        <div style="background: rgba(255, 255, 255, 0.45); border: 1px solid rgba(255, 255, 255, 0.5); border-radius: 8px; padding: 18px; min-height: 120px;">
-                            <div style="font-weight: 700; color: #dc2626; margin-bottom: 12px; font-size: 0.95rem; display: flex; align-items: center;">
-                                <span style="margin-right: 8px;">🔴</span> Missing Sectors (Gaps) ({len(missing_sectors)})
-                            </div>
-                            <div style="display: flex; flex-wrap: wrap; gap: 4px;">
-                                {missing_html}
-                            </div>
-                        </div>
-                    </div>
-                    """
-                    st.markdown(gaps_layout, unsafe_allow_html=True)
-        
-        st.divider()
         contribution = (
             holdings.groupby("Security", dropna=False)["PnL Rs"]
             .sum()
@@ -969,64 +830,22 @@ else:
             .sort_values("PnL Rs", ascending=False)
         )
         contribution_chart = alt.Chart(contribution.head(10)).mark_bar().encode(
-            x=alt.X("PnL Rs:Q", title="PnL Rs"),
-            y=alt.Y("Security:N", sort="-x"),
-            tooltip=["Security", alt.Tooltip("PnL Rs", format=",.0f")],
-        ).properties(height=360, title="Top Contributors to P&L")
-
-        st.markdown("### Top P&L Contributors")
+            x=alt.X("PnL Rs:Q", title="PnL (₹)"),
+            y=alt.Y("Security:N", sort="-x", title="Security"),
+            color=alt.condition(
+                alt.datum["PnL Rs"] > 0,
+                alt.value("#16a34a"),
+                alt.value("#ef4444"),
+            ),
+            tooltip=["Security", alt.Tooltip("PnL Rs", format=",.0f", title="P&L (₹)")],
+        ).properties(height=340, title="Top 10 Contributors to P&L")
         st.altair_chart(contribution_chart, width='stretch')
 
-    # --- Tab 3: Fundamentals Audit & Health ---
-    with tab_health:
-        st.subheader("Holdings Financial Health & Quality Audit")
+        st.divider()
 
-        health_col1, health_col2, health_col3 = st.columns(3)
-        health_col1.metric("Health Score", f"{health:.1f}/100")
-        health_col2.metric("Avg Stock Quality", f"{avg_quality:.1f}/100")
-        health_col3.metric("Sector Diversity", sector_count)
-        
-        with health_col1:
-            with st.popover("❓ How is this calculated?"):
-                st.markdown("""
-                ### 📊 Portfolio Health Calculation
-                The health score is computed out of **100 points** based on the following rules:
-                
-                1. **Diversification (Max 25 pts):**
-                   - `min(number_of_holdings * 2, 25)`
-                2. **Concentration Control (Max 25 pts):**
-                   - **25 points** if no single stock exceeds `25%` weight.
-                   - **10 points** if any stock exceeds `25%` weight (concentration penalty).
-                3. **Sector Diversity (Max 20 pts):**
-                   - `min(unique_sectors * 2, 20)`
-                4. **Average Quality (Max 20 pts):**
-                   - `(average_portfolio_quality / 100) * 20`
-                5. **Cash Buffer (Fixed 10 pts):**
-                   - Fixed 10 points for liquidity buffer.
-                """)
-
-        st.write("")
-        
-        if require_data(merged, "Upload Stock Universe metadata in Stock Screener to review holdings fundamentals."):
+        if require_data(merged, "Upload Stock Universe metadata in Stock Universe & Screening to review valuation & quality analytics."):
             merged["Sector"] = merged["Sub-Sector"].fillna("Unknown")
             merged["QUALITY_SCORE"] = merged["QUALITY_SCORE"].fillna(0).astype(float)
-            available_cols = [c for c in ["Security", "QUALITY_SCORE", "ROCE", "Return on Equity", "Debt to Equity", "5Y CAGR", "PE Ratio", "Fundamental Score"] if c in merged.columns]
-            audit_df = merged[available_cols].copy()
-            st.dataframe(
-                audit_df,
-                width='stretch',
-                hide_index=True,
-                column_config={
-                    "Security": "Ticker Symbol",
-                    "QUALITY_SCORE": st.column_config.NumberColumn("Quality Rating", format="%.0f/100"),
-                    "ROCE": st.column_config.NumberColumn("ROCE (%)", format="%.1f%%"),
-                    "Return on Equity": st.column_config.NumberColumn("Return on Equity (%)", format="%.1f%%"),
-                    "Debt to Equity": st.column_config.NumberColumn("D/E Ratio", format="%.2f"),
-                    "5Y CAGR": st.column_config.NumberColumn("5Y CAGR (%)", format="%.1f%%"),
-                    "PE Ratio": st.column_config.NumberColumn("PE Ratio", format="%.2f"),
-                    "Fundamental Score": st.column_config.NumberColumn("Fundamental Score", format="%.1f")
-                }
-            )
 
             # Scatter plot: PE Ratio vs. Quality Score
             fig_scatter = px.scatter(
@@ -1036,7 +855,7 @@ else:
                 text="Security",
                 size="Current Value Rs",
                 color="Sub-Sector" if "Sub-Sector" in merged.columns else None,
-                title="Holdings Value: Valuation (P/E) vs. Quality Score (Size of bubble represents holding value)",
+                title="Holdings Value: Valuation (P/E) vs. Quality Score (Bubble size = holding value)",
                 hover_data=[c for c in ["Security", "ROCE", "Return on Equity", "Debt to Equity"] if c in merged.columns]
             )
             fig_scatter.update_layout(
@@ -1049,7 +868,6 @@ else:
             st.plotly_chart(fig_scatter, width='stretch')
 
             st.subheader("Sector Quality and P&L Breakdown")
-            
             col_quality_charts = st.columns(2)
             with col_quality_charts[0]:
                 quality_by_sector = (
@@ -1063,7 +881,7 @@ else:
                     x="QUALITY_SCORE",
                     y="Sector",
                     color="QUALITY_SCORE",
-                    title="Average Quality Score by Sector",
+                    title="Average Quality Score by Sub-Sector",
                     color_continuous_scale="Viridis"
                 )
                 fig_qual_sec.update_layout(
@@ -1086,7 +904,7 @@ else:
                     x="PnL %",
                     y="Sector",
                     orientation="h",
-                    title="Average Sector P&L %",
+                    title="Average Sub-Sector P&L %",
                     color="PnL %",
                     color_continuous_scale="RdYlGn"
                 )
@@ -1098,16 +916,46 @@ else:
                 )
                 st.plotly_chart(fig_perf_sec, width='stretch')
 
-            st.markdown(
-                "### Health Analysis Notes"
-                "\n- Health score uses quality and sector diversification to highlight portfolio resilience."
-                "\n- Quality scores are averaged by sector to identify stronger exposures."
-                "\n- Sector-level P&L percent offers a view of portfolio performance across exposures."
-            )
-        else:
-            st.info("Portfolio health metrics require universe metadata uploaded in Stock Screener.")
+        with st.expander("🗂️ Raw Asset Class & Broker Sector Breakdown", expanded=False):
+            raw_c1, raw_c2 = st.columns(2)
+            with raw_c1:
+                asset_alloc = (
+                    holdings.groupby("Asset Class")["Current Value Rs"]
+                    .sum()
+                    .reset_index()
+                    .sort_values("Current Value Rs", ascending=False)
+                )
+                asset_alloc["Allocation %"] = asset_alloc["Current Value Rs"] / total_current * 100
+                st.markdown("**By Asset Class**")
+                st.dataframe(
+                    asset_alloc,
+                    width='stretch',
+                    hide_index=True,
+                    column_config={
+                        "Current Value Rs": st.column_config.NumberColumn("Current Value (₹)", format="₹%,.2f"),
+                        "Allocation %": st.column_config.NumberColumn("Allocation (%)", format="%.2f%%"),
+                    },
+                )
+            with raw_c2:
+                broker_alloc = (
+                    holdings.groupby("Broker Sector")["Current Value Rs"]
+                    .sum()
+                    .reset_index()
+                    .sort_values("Current Value Rs", ascending=False)
+                )
+                broker_alloc["Allocation %"] = broker_alloc["Current Value Rs"] / total_current * 100
+                st.markdown("**By Broker Sector**")
+                st.dataframe(
+                    broker_alloc,
+                    width='stretch',
+                    hide_index=True,
+                    column_config={
+                        "Current Value Rs": st.column_config.NumberColumn("Current Value (₹)", format="₹%,.2f"),
+                        "Allocation %": st.column_config.NumberColumn("Allocation (%)", format="%.2f%%"),
+                    },
+                )
 
-    # --- Tab 4: Export PDF Report ---
+    # --- Tab 3: Export PDF Report ---
     with tab_export:
         st.subheader("📥 Export Executive Report (PDF)")
         st.write("Generate a formal, publication-ready PDF report summary of your portfolio for presentation or archives.")
