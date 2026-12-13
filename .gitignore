@@ -10,3 +10,7 @@ config/gdrive_service_account.json
 config/gdrive_config.json
 config/gdrive/
 config/gdrive/*.json
+InvestIQ.exe
+build/
+dist/
+*.spec
