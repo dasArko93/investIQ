@@ -622,6 +622,7 @@ class MFConsensusEngine:
         category_filter=None,
         top_n_aum: int = None,
         selection_mode: str = "funnel",
+        gap_data: dict = None,
     ) -> list[dict]:
         """
         Step 5: Next Best Action & Recommendation Framework.
@@ -631,12 +632,13 @@ class MFConsensusEngine:
           3. Review Candidate: User Weight > 5%, Confidence < 5%
           4. Rebalance: User Sector Weight exceeds MF Sector Weight by > 15%
         """
-        gap_data = cls.get_portfolio_gap_analysis(
-            snapshot_month=snapshot_month,
-            category_filter=category_filter,
-            top_n_aum=top_n_aum,
-            selection_mode=selection_mode,
-        )
+        if gap_data is None:
+            gap_data = cls.get_portfolio_gap_analysis(
+                snapshot_month=snapshot_month,
+                category_filter=category_filter,
+                top_n_aum=top_n_aum,
+                selection_mode=selection_mode,
+            )
         matched_df = gap_data.get("matched_df", pd.DataFrame())
         if matched_df.empty:
             return []
