@@ -23,6 +23,8 @@ DEFAULT_SERVICE_ACCOUNT_FILE = GDRIVE_DIR / "gdrive_service_account.json"
 LEGACY_SERVICE_ACCOUNT_FILE = CONFIG_DIR / "gdrive_service_account.json"
 LOCAL_DB_PATH = DATA_DIR / "investiq.db"
 REMOTE_BACKUP_FILENAME = "investiq_backup.db"
+LOCAL_AMC_DB_PATH = DATA_DIR / "amc_disclosures.db"
+REMOTE_AMC_BACKUP_FILENAME = "amc_disclosures.db"
 DEFAULT_FOLDER_ID = "1atBhonsk_qdG7KW9zShYCppmtWYvxAmO"
 
 # Scopes required for Drive file operations
@@ -400,10 +402,14 @@ class GoogleDriveService:
     # Automated Backup & Upload
     # -----------------------------------------------------------------------
     @classmethod
-    def auto_backup_db(cls, local_db_path: Path = None) -> Dict[str, Any]:
+    def auto_backup_db(
+        cls,
+        local_db_path: Path = None,
+        remote_filename: str = REMOTE_BACKUP_FILENAME,
+    ) -> Dict[str, Any]:
         """
-        Backs up local SQLite database to Google Drive as 'investiq_backup.db'.
-        Safe operation: uses SQLite's backup API or file copy to prevent dirty reads.
+        Backs up a local SQLite database to Google Drive (default: 'investiq_backup.db').
+        Safe operation: uses SQLite's backup API to prevent dirty reads.
         """
         cfg = cls.get_config()
         if not cfg.get("auto_backup_enabled", True):
@@ -422,10 +428,10 @@ class GoogleDriveService:
             service = cls._build_drive_service()
             folder_id = cfg["folder_id"]
 
-            # Create a clean, consistent snapshot using SQLite vacuum/backup
-            snapshot_dir = DATA_DIR / "snapshots"
-            snapshot_dir.mkdir(exist_ok=True)
-            snapshot_path = snapshot_dir / f"investiq_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
+            # Create a clean, consistent snapshot in OS temp directory using SQLite backup API
+            import tempfile
+            stem = Path(remote_filename).stem
+            snapshot_path = Path(tempfile.gettempdir()) / f"{stem}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
 
             # Safe SQLite backup
             source_conn = sqlite3.connect(str(db_path))
@@ -435,8 +441,8 @@ class GoogleDriveService:
             dest_conn.close()
             source_conn.close()
 
-            # Search if investiq_backup.db already exists in this folder
-            q = f"'{folder_id}' in parents and name = '{REMOTE_BACKUP_FILENAME}' and trashed = false"
+            # Search if remote file already exists in this folder
+            q = f"'{folder_id}' in parents and name = '{remote_filename}' and trashed = false"
             res = service.files().list(q=q, fields="files(id, name)").execute()
             existing_files = res.get("files", [])
 
@@ -452,9 +458,9 @@ class GoogleDriveService:
                 action = "updated"
             else:
                 file_metadata = {
-                    "name": REMOTE_BACKUP_FILENAME,
+                    "name": remote_filename,
                     "parents": [folder_id],
-                    "description": "InvestIQ Automated SQLite Database Backup"
+                    "description": f"InvestIQ Automated SQLite Backup ({remote_filename})"
                 }
                 updated = service.files().create(
                     body=file_metadata,
@@ -485,6 +491,68 @@ class GoogleDriveService:
 
         except Exception as e:
             logger.error(f"Google Drive auto-backup failed: {e}")
+            return {"status": "error", "message": str(e)}
+
+    @classmethod
+    def auto_backup_amc_db(cls, local_db_path: Path = None) -> Dict[str, Any]:
+        """Backs up the append-only, row-level deduped AMC disclosures SQLite DB to Google Drive."""
+        return cls.auto_backup_db(
+            local_db_path=local_db_path or LOCAL_AMC_DB_PATH,
+            remote_filename=REMOTE_AMC_BACKUP_FILENAME,
+        )
+
+    @classmethod
+    def auto_restore_amc_db(cls, target_db_path: Path = None, force: bool = False) -> Dict[str, Any]:
+        """Restores 'amc_disclosures_backup.db' from Google Drive if available."""
+        cfg = cls.get_config()
+        if not force and not cfg.get("auto_restore_enabled", True):
+            return {"status": "skipped", "reason": "auto_restore_disabled"}
+        if not cls.is_configured():
+            return {"status": "skipped", "reason": "not_configured"}
+
+        db_path = Path(target_db_path or LOCAL_AMC_DB_PATH)
+        try:
+            import io
+            from googleapiclient.http import MediaIoBaseDownload
+
+            service = cls._build_drive_service()
+            folder_id = cfg["folder_id"]
+            q = f"'{folder_id}' in parents and name = '{REMOTE_AMC_BACKUP_FILENAME}' and trashed = false"
+            res = service.files().list(
+                q=q,
+                fields="files(id, name, modifiedTime, size)",
+                orderBy="modifiedTime desc",
+            ).execute()
+            files = res.get("files", [])
+            if not files:
+                return {"status": "no_remote_backup", "message": f"No '{REMOTE_AMC_BACKUP_FILENAME}' found in Drive."}
+
+            remote_id = files[0]["id"]
+            if db_path.exists() and not force:
+                return {"status": "skipped", "reason": "local_exists"}
+
+            tmp_path = DATA_DIR / f"_tmp_{REMOTE_AMC_BACKUP_FILENAME}"
+            request = service.files().get_media(fileId=remote_id)
+            with open(tmp_path, "wb") as fh:
+                downloader = MediaIoBaseDownload(fh, request)
+                done = False
+                while not done:
+                    _, done = downloader.next_chunk()
+
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            src = sqlite3.connect(str(tmp_path))
+            dst = sqlite3.connect(str(db_path))
+            with dst:
+                src.backup(dst)
+            dst.close()
+            src.close()
+            try:
+                tmp_path.unlink()
+            except Exception:
+                pass
+            return {"status": "restored", "file_name": REMOTE_AMC_BACKUP_FILENAME, "path": str(db_path)}
+        except Exception as e:
+            logger.error(f"Google Drive AMC DB restore failed: {e}")
             return {"status": "error", "message": str(e)}
 
     # -----------------------------------------------------------------------

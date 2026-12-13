@@ -34,8 +34,129 @@ class MFConsensusEngine:
         finally:
             db.close()
 
+    @staticmethod
+    def _normalize_category_filter(category_filter) -> set[str] | None:
+        """Converts str or list[str] category filter into a set of canonical SEBI categories, or None for All."""
+        from engines.mutual_fund_funnel import normalize_sebi_category
+
+        if not category_filter:
+            return None
+        if isinstance(category_filter, str):
+            if category_filter in ("All", "All Categories"):
+                return None
+            return {normalize_sebi_category(category_filter)}
+        cats = {
+            normalize_sebi_category(c)
+            for c in category_filter
+            if c and c not in ("All", "All Categories")
+        }
+        return cats or None
+
     @classmethod
-    def get_consensus_metrics(cls, snapshot_month: str = None, category_filter: str = "All", top_n_aum: int = None) -> pd.DataFrame:
+    def get_funnel_results(
+        cls,
+        snapshot_month: str = None,
+        category_filter=None,
+        top_n: int = 10,
+        category_top_n: dict = None,
+        apply_overlap_guardrail: bool = False,
+        config: dict = None,
+    ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+        """
+        Loads MFScheme (and optionally snapshot MFSchemeHolding for Gate 4) from SQLite
+        and executes the 5-gate deterministic mutual fund screening funnel.
+        """
+        from engines.mutual_fund_funnel import normalize_sebi_category, run_screening_funnel
+
+        allowed_cats = cls._normalize_category_filter(category_filter)
+
+        db = SessionLocal()
+        try:
+            schemes = db.query(MFScheme).all()
+            if not schemes:
+                return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+            rows = []
+            for s in schemes:
+                canon_cat = normalize_sebi_category(s.category, s.scheme_name)
+                if allowed_cats is not None and canon_cat not in allowed_cats:
+                    continue
+                rows.append({
+                    "id": s.id,
+                    "scheme_code": s.scheme_code,
+                    "scheme_name": s.scheme_name,
+                    "amc_name": s.amc,
+                    "plan_type": s.plan_type or "Direct",
+                    "category": canon_cat,
+                    "team_managed_process": bool(s.team_managed_process),
+                    "scheme_age_years": s.scheme_age_years,
+                    "manager_tenure_years": s.manager_tenure_years,
+                    "aum_cr": s.aum_cr,
+                    "ter_pct": s.ter_pct,
+                    "rolling_3y_outperf_pct": s.rolling_3y_outperf_pct,
+                    "rolling_5y_outperf_pct": s.rolling_5y_outperf_pct,
+                    "downside_capture_ratio": s.downside_capture_ratio,
+                    "information_ratio": s.information_ratio,
+                    "sharpe_ratio": s.sharpe_ratio,
+                    "sortino_ratio": s.sortino_ratio,
+                    "portfolio_pe_ratio": s.portfolio_pe_ratio,
+                    "portfolio_pb_ratio": s.portfolio_pb_ratio,
+                    "top_10_stock_concentration_pct": s.top_10_stock_concentration_pct,
+                    "active_share_pct": s.active_share_pct,
+                    "liquidation_days_50pct": s.liquidation_days_50pct,
+                    "aaa_sov_allocation_pct": s.aaa_sov_allocation_pct,
+                    "modified_duration_years": s.modified_duration_years,
+                    "ytm_pct": s.ytm_pct,
+                    "tracking_error_pct": s.tracking_error_pct,
+                    "tracking_difference_pct": s.tracking_difference_pct,
+                })
+
+            schemes_df = pd.DataFrame(rows)
+            if schemes_df.empty:
+                return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+            holdings_df = None
+            if apply_overlap_guardrail:
+                if not snapshot_month:
+                    snap = db.query(MFPortfolioSnapshot).order_by(MFPortfolioSnapshot.snapshot_date.desc()).first()
+                else:
+                    snap = db.query(MFPortfolioSnapshot).filter(MFPortfolioSnapshot.month_str == snapshot_month).first()
+                if snap:
+                    id_to_code = {s.id: s.scheme_code for s in schemes}
+                    h_rows = db.query(MFSchemeHolding).filter(
+                        MFSchemeHolding.snapshot_date == snap.snapshot_date
+                    ).all()
+                    if h_rows:
+                        holdings_df = pd.DataFrame([
+                            {
+                                "scheme_code": id_to_code.get(h.scheme_id, str(h.scheme_id)),
+                                "stock_isin": h.isin or h.ticker,
+                                "weight_pct": float(h.weight_pct or 0.0),
+                            }
+                            for h in h_rows
+                            if h.scheme_id in id_to_code
+                        ])
+
+            return run_screening_funnel(
+                schemes_df=schemes_df,
+                top_n=top_n,
+                category_top_n=category_top_n,
+                holdings_df=holdings_df,
+                config=config,
+            )
+        finally:
+            db.close()
+
+    @classmethod
+    def get_consensus_metrics(
+        cls,
+        snapshot_month: str = None,
+        category_filter: str = "All",
+        top_n_aum: int = None,
+        selection_mode: str = "funnel",
+        category_top_n: dict = None,
+        apply_overlap_guardrail: bool = False,
+    ) -> pd.DataFrame:
         """
         Step 2: Consolidated Consensus Metrics Calculation.
         Calculates:
@@ -44,6 +165,8 @@ class MFConsensusEngine:
           - Conviction Weight (Mean allocation among schemes actively holding the stock)
           - 3-tier hierarchy tags (Market Cap -> Sector -> Stock)
         """
+        from engines.mutual_fund_funnel import normalize_sebi_category
+
         db = SessionLocal()
         try:
             # Determine snapshot date
@@ -60,17 +183,56 @@ class MFConsensusEngine:
                 target_date = snap.snapshot_date
                 month_label = snap.month_str
 
-            # Schemes query with optional category filter & AUM ranking
-            scheme_query = db.query(MFScheme)
-            if category_filter and category_filter not in ("All", "All Categories"):
-                scheme_query = scheme_query.filter(MFScheme.category == category_filter)
-            
-            # Order schemes dynamically by AUM descending for cohort selection
-            scheme_query = scheme_query.order_by(MFScheme.aum_cr.desc())
-            if top_n_aum and top_n_aum > 0:
-                scheme_query = scheme_query.limit(top_n_aum)
+            # Only include schemes that actually have holdings for target_date so
+            # syncing 400+ live AMFI schemes does not dilute Confidence % or Avg Weight %
+            holding_scheme_ids_for_date = {
+                row[0]
+                for row in db.query(MFSchemeHolding.scheme_id)
+                .filter(MFSchemeHolding.snapshot_date == target_date)
+                .distinct()
+                .all()
+            }
+            if not holding_scheme_ids_for_date:
+                return pd.DataFrame()
 
-            schemes = scheme_query.all()
+            # Schemes selection: 5-gate screening funnel (default for Top N) or raw AUM ranking
+            allowed_cats = cls._normalize_category_filter(category_filter)
+            if top_n_aum and top_n_aum > 0 and selection_mode == "funnel":
+                top_n_df, _, _ = cls.get_funnel_results(
+                    snapshot_month=month_label,
+                    category_filter=category_filter,
+                    top_n=int(top_n_aum),
+                    category_top_n=category_top_n,
+                    apply_overlap_guardrail=apply_overlap_guardrail,
+                )
+                if not top_n_df.empty:
+                    top_n_df = top_n_df[top_n_df["id"].isin(holding_scheme_ids_for_date)]
+                if top_n_df.empty:
+                    return pd.DataFrame()
+                # If querying across multiple/all categories, cap overall pool to top_n_aum by composite_score
+                if allowed_cats is None or len(allowed_cats) > 1:
+                    top_n_df = top_n_df.sort_values(
+                        by=["composite_score", "aum_cr"], ascending=[False, False]
+                    ).head(int(top_n_aum))
+                selected_ids = [int(x) for x in top_n_df["id"].tolist()]
+                schemes = db.query(MFScheme).filter(MFScheme.id.in_(selected_ids)).all()
+            else:
+                all_schemes = (
+                    db.query(MFScheme)
+                    .filter(MFScheme.id.in_(holding_scheme_ids_for_date))
+                    .order_by(MFScheme.aum_cr.desc())
+                    .all()
+                )
+                if allowed_cats is not None:
+                    schemes = [
+                        s for s in all_schemes
+                        if normalize_sebi_category(s.category, s.scheme_name) in allowed_cats
+                    ]
+                else:
+                    schemes = all_schemes
+                if top_n_aum and top_n_aum > 0:
+                    schemes = schemes[:int(top_n_aum)]
+
             total_schemes = len(schemes)
             if total_schemes == 0:
                 return pd.DataFrame()
@@ -160,7 +322,15 @@ class MFConsensusEngine:
             db.close()
 
     @classmethod
-    def get_temporal_deltas(cls, t0_month: str = None, t1_month: str = None, top_n_aum: int = None) -> pd.DataFrame:
+    def get_temporal_deltas(
+        cls,
+        t0_month: str = None,
+        t1_month: str = None,
+        top_n_aum: int = None,
+        selection_mode: str = "funnel",
+        apply_overlap_guardrail: bool = False,
+        category_filter=None,
+    ) -> pd.DataFrame:
         """
         Step 3: Delta Tracking Engine (Temporal Analysis).
         Compares selected month (T0) vs preceding month (T-1):
@@ -190,8 +360,20 @@ class MFConsensusEngine:
             else:
                 t1_month = snap_months[1]
 
-        df_t0 = cls.get_consensus_metrics(snapshot_month=t0_month, top_n_aum=top_n_aum)
-        df_t1 = cls.get_consensus_metrics(snapshot_month=t1_month, top_n_aum=top_n_aum)
+        df_t0 = cls.get_consensus_metrics(
+            snapshot_month=t0_month,
+            category_filter=category_filter,
+            top_n_aum=top_n_aum,
+            selection_mode=selection_mode,
+            apply_overlap_guardrail=apply_overlap_guardrail,
+        )
+        df_t1 = cls.get_consensus_metrics(
+            snapshot_month=t1_month,
+            category_filter=category_filter,
+            top_n_aum=top_n_aum,
+            selection_mode=selection_mode,
+            apply_overlap_guardrail=apply_overlap_guardrail,
+        )
 
         if df_t0.empty and df_t1.empty:
             return pd.DataFrame()
@@ -266,7 +448,14 @@ class MFConsensusEngine:
         return merged[out_cols].sort_values(by=["Delta_Weight", "Delta_Confidence"], ascending=[False, False])
 
     @classmethod
-    def get_portfolio_gap_analysis(cls, snapshot_month: str = None, top_n_aum: int = None) -> dict:
+    def get_portfolio_gap_analysis(
+        cls,
+        snapshot_month: str = None,
+        top_n_aum: int = None,
+        selection_mode: str = "funnel",
+        apply_overlap_guardrail: bool = False,
+        category_filter=None,
+    ) -> dict:
         """
         Step 4: Personal Portfolio Gap & Misalignment Engine.
         Matches user portfolio against MF consensus using ISIN.
@@ -297,8 +486,20 @@ class MFConsensusEngine:
         finally:
             db.close()
 
-        consensus_df = cls.get_consensus_metrics(snapshot_month=snapshot_month, top_n_aum=top_n_aum)
-        deltas_df = cls.get_temporal_deltas(t0_month=snapshot_month, top_n_aum=top_n_aum)
+        consensus_df = cls.get_consensus_metrics(
+            snapshot_month=snapshot_month,
+            category_filter=category_filter,
+            top_n_aum=top_n_aum,
+            selection_mode=selection_mode,
+            apply_overlap_guardrail=apply_overlap_guardrail,
+        )
+        deltas_df = cls.get_temporal_deltas(
+            t0_month=snapshot_month,
+            category_filter=category_filter,
+            top_n_aum=top_n_aum,
+            selection_mode=selection_mode,
+            apply_overlap_guardrail=apply_overlap_guardrail,
+        )
 
         if consensus_df.empty:
             return {
@@ -415,7 +616,13 @@ class MFConsensusEngine:
         }
 
     @classmethod
-    def get_next_best_actions(cls) -> list[dict]:
+    def get_next_best_actions(
+        cls,
+        snapshot_month: str = None,
+        category_filter=None,
+        top_n_aum: int = None,
+        selection_mode: str = "funnel",
+    ) -> list[dict]:
         """
         Step 5: Next Best Action & Recommendation Framework.
         Automated business rules:
@@ -424,7 +631,12 @@ class MFConsensusEngine:
           3. Review Candidate: User Weight > 5%, Confidence < 5%
           4. Rebalance: User Sector Weight exceeds MF Sector Weight by > 15%
         """
-        gap_data = cls.get_portfolio_gap_analysis()
+        gap_data = cls.get_portfolio_gap_analysis(
+            snapshot_month=snapshot_month,
+            category_filter=category_filter,
+            top_n_aum=top_n_aum,
+            selection_mode=selection_mode,
+        )
         matched_df = gap_data.get("matched_df", pd.DataFrame())
         if matched_df.empty:
             return []
@@ -537,7 +749,10 @@ class MFConsensusEngine:
         rebalance_mode: str = "self_funding",
         portfolio_id: str = "PORT001",
         snapshot_month: str = None,
-        top_n_aum: int = None
+        top_n_aum: int = None,
+        selection_mode: str = "funnel",
+        apply_overlap_guardrail: bool = False,
+        category_filter=None,
     ) -> dict:
         """
         Step 6: Interactive Portfolio Rebalancing Simulator.
@@ -549,7 +764,13 @@ class MFConsensusEngine:
           - Active Variance (Tracking Error proxy) reduction
           - Actionable Capital reallocation amounts (₹ Buy / ₹ Sell)
         """
-        gap_data = cls.get_portfolio_gap_analysis(snapshot_month=snapshot_month, top_n_aum=top_n_aum)
+        gap_data = cls.get_portfolio_gap_analysis(
+            snapshot_month=snapshot_month,
+            category_filter=category_filter,
+            top_n_aum=top_n_aum,
+            selection_mode=selection_mode,
+            apply_overlap_guardrail=apply_overlap_guardrail,
+        )
         matched_df = gap_data.get("matched_df", pd.DataFrame())
         if matched_df.empty:
             return {}

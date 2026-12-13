@@ -424,6 +424,9 @@ def require_auth():
                     res = GoogleDriveService.auto_restore_db()
                     if res.get("status") == "restored":
                         st.toast(f"☁️ Auto-restored database from Google Drive ({round(res.get('size_bytes', 0)/1024, 1)} KB)", icon="☁️")
+                    amc_res = GoogleDriveService.auto_restore_amc_db()
+                    if amc_res.get("status") == "restored":
+                        st.toast("☁️ Auto-restored AMC disclosures DB from Google Drive", icon="☁️")
             except Exception:
                 pass
         return True
