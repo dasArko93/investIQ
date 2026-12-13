@@ -310,6 +310,31 @@ class MFDisclosureService:
             )])
         }
 
+    @classmethod
+    def get_amc_aum_summary(cls) -> list[dict]:
+        """Returns Top AMCs ranked by total money managed (AUM in Cr) and scheme count."""
+        from database.db import SessionLocal
+        from database.models import MFScheme
+        from sqlalchemy import func
+        db = SessionLocal()
+        results = []
+        try:
+            rows = db.query(
+                MFScheme.amc,
+                func.sum(MFScheme.aum_cr).label("total_aum"),
+                func.count(MFScheme.id).label("scheme_count")
+            ).group_by(MFScheme.amc).order_by(func.sum(MFScheme.aum_cr).desc()).all()
+            for r in rows:
+                if r[0]:
+                    results.append({
+                        "AMC": r[0],
+                        "Total Money Managed (₹ Cr)": int(round(float(r[1] or 0.0))),
+                        "Scheme Count": int(r[2] or 0)
+                    })
+        finally:
+            db.close()
+        return results
+
     # -----------------------------------------------------------------------
     # Comprehensive Seed Data for All Major Indian Fund Houses
     # -----------------------------------------------------------------------
@@ -356,14 +381,17 @@ class MFDisclosureService:
         try:
             existing_schemes = db.query(MFScheme).count()
             existing_snaps = db.query(MFPortfolioSnapshot).count()
-            if existing_schemes > 0 and existing_snaps >= 3 and not overwrite:
+            latest_expected_month = cls.get_latest_disclosure_months(1)[0][1]
+            existing_months = [s.month_str for s in db.query(MFPortfolioSnapshot).all()]
+
+            if existing_schemes > 0 and existing_snaps >= 3 and (latest_expected_month in existing_months) and not overwrite:
                 return {
                     "status": "already_seeded",
                     "schemes_count": existing_schemes,
                     "snapshots": [s.month_str for s in db.query(MFPortfolioSnapshot).order_by(MFPortfolioSnapshot.snapshot_date.desc()).all()]
                 }
 
-            if overwrite or (existing_schemes > 0 and existing_snaps < 3):
+            if overwrite or (existing_schemes == 0 or existing_snaps < 3 or latest_expected_month not in existing_months):
                 db.query(MFSchemeHolding).delete()
                 db.query(MFPortfolioSnapshot).delete()
                 db.query(MFScheme).delete()
