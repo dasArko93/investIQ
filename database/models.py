@@ -284,15 +284,37 @@ class MFHolding(Base):
 
 
 class MFScheme(Base):
-    """Mutual fund scheme metadata categorized by SEBI market cap classification."""
+    """Mutual fund scheme metadata categorized by SEBI classification with screening funnel metrics."""
     __tablename__ = "schemes"
 
     id = Column(Integer, primary_key=True)
     scheme_code = Column(String, unique=True, index=True)
     scheme_name = Column(String, index=True)
     amc = Column(String, index=True)
-    category = Column(String, index=True)  # Large Cap, Mid Cap, Small Cap, Flexi/Multi Cap
+    category = Column(String, index=True)  # Canonical SEBI category (Large-Cap, Mid-Cap, Flexi-Cap, Multi-Cap, etc.)
     aum_cr = Column(Float, default=0.0)
+    amfi_code = Column(Integer, nullable=True, index=True)
+    plan_type = Column(String, default="Direct")
+    team_managed_process = Column(Integer, default=0)  # 0/1 boolean
+    scheme_age_years = Column(Float, nullable=True)
+    manager_tenure_years = Column(Float, nullable=True)
+    ter_pct = Column(Float, nullable=True)
+    rolling_3y_outperf_pct = Column(Float, nullable=True)
+    rolling_5y_outperf_pct = Column(Float, nullable=True)
+    downside_capture_ratio = Column(Float, nullable=True)
+    information_ratio = Column(Float, nullable=True)
+    sharpe_ratio = Column(Float, nullable=True)
+    sortino_ratio = Column(Float, nullable=True)
+    portfolio_pe_ratio = Column(Float, nullable=True)
+    portfolio_pb_ratio = Column(Float, nullable=True)
+    top_10_stock_concentration_pct = Column(Float, nullable=True)
+    active_share_pct = Column(Float, nullable=True)
+    liquidation_days_50pct = Column(Float, nullable=True)
+    aaa_sov_allocation_pct = Column(Float, nullable=True)
+    modified_duration_years = Column(Float, nullable=True)
+    ytm_pct = Column(Float, nullable=True)
+    tracking_error_pct = Column(Float, nullable=True)
+    tracking_difference_pct = Column(Float, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -338,4 +360,4 @@ class UserPortfolioHolding(Base):
     current_weight_pct = Column(Float, default=0.0)
     current_value = Column(Float, default=0.0)
     snapshot_date = Column(DateTime, default=datetime.utcnow, index=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.utcnow)

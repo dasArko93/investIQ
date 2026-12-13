@@ -16,6 +16,10 @@ import streamlit as st
 from utils.page_utils import merged_holdings, render_sidebar, require_auth
 from services.mf_disclosure_service import MFDisclosureService
 from engines.mf_consensus_engine import MFConsensusEngine
+from engines.mutual_fund_funnel import (
+    SEBI_CATEGORY_DESCRIPTIONS,
+    get_category_description,
+)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Page Config
@@ -64,7 +68,8 @@ st.markdown(
         box-shadow: 0 10px 24px rgba(99,102,241,0.12);
     }
     .kpi-val  { font-size: 1.85rem; font-weight: 800; color: #4f46e5; line-height: 1.1; }
-    .kpi-lbl  { font-size: 0.82rem; color: #475569; font-weight: 600; margin-top: 4px; text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi-lbl  { font-size: 0.80rem; color: #1e293b; font-weight: 700; margin-top: 5px; letter-spacing: 0.02em; }
+    .kpi-sub  { font-size: 0.70rem; color: #64748b; font-weight: 500; margin-top: 2px; }
 
     .guide-box {
         background: rgba(255, 255, 255, 0.70);
@@ -114,6 +119,53 @@ st.markdown(
         border-left: 4px solid #6366f1; padding-left: 12px;
         margin: 20px 0 14px 0;
     }
+    .mf-funnel-wrap {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 8px;
+        padding: 16px 14px;
+        background: rgba(255, 255, 255, 0.45);
+        backdrop-filter: blur(16px);
+        -webkit-backdrop-filter: blur(16px);
+        border: 1px solid rgba(255, 255, 255, 0.65);
+        border-radius: 18px;
+        box-shadow: 0 10px 28px rgba(31, 38, 135, 0.05);
+        margin-bottom: 14px;
+    }
+    .mf-funnel-stage {
+        border-radius: 14px;
+        padding: 12px 18px;
+        background: rgba(255, 255, 255, 0.78);
+        border: 1px solid rgba(99, 102, 241, 0.22);
+        box-shadow: 0 5px 16px rgba(15, 23, 42, 0.04);
+        box-sizing: border-box;
+    }
+    .mf-funnel-hdr {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+    }
+    .mf-funnel-title {
+        font-size: 0.85rem;
+        font-weight: 800;
+        letter-spacing: 0.02em;
+        color: #1e1b4b;
+        text-transform: uppercase;
+    }
+    .mf-funnel-sub {
+        font-size: 0.78rem;
+        color: #475569;
+        margin-top: 4px;
+    }
+    .mf-funnel-arrow {
+        font-size: 1.05rem;
+        line-height: 1;
+        color: #6366f1;
+        font-weight: 800;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -146,13 +198,12 @@ with st.expander("📖 User Guide: Architecture, Workflow & Metric Interpretatio
 <div class="guide-step">
 <div class="guide-badge">1</div>
 <div>
-<strong>Data Ingestion & Local Archiving:</strong><br/>
-Click <em>"Download All Disclosures"</em> to automatically ingest official monthly portfolio disclosures across <strong>50+ flagship equity schemes</strong> from 19+ leading Indian AMCs 
-(HDFC, SBI, ICICI Prudential, Kotak, Axis, Nippon India, Parag Parikh, Quant, Mirae Asset, Invesco, Bandhan, Edelweiss, Tata, DSP, UTI, etc.).
+<strong>Asset Management Companies (AMC) Disclosure Data Ingestion &amp; Google Drive Sync:</strong><br/>
+Click <em>"🔄 Sync Live AMFI &amp; Disclosures"</em> to run the unified, non-destructive automated pipeline:
 <ul style="margin:6px 0 0 16px; padding:0; line-height:1.5;">
-<li><strong>Dynamic Rolling Disclosure Snapshots:</strong> Automatically generates the 3 latest completed disclosure periods (e.g., T<sub>0</sub>, T<sub>-1</sub>, T<sub>-2</sub>) dynamically based on the current calendar month with zero hardcoded dates.</li>
-<li><strong>Automated NSE/BSE Securities Master:</strong> Resolves 5,850+ listed stocks and ETFs via live-cached official NSE security archives (<code>EQUITY_L.csv</code> and <code>eq_etfseclist.csv</code>) with dynamic SEBI Market Cap ranking (1–100 Large Cap, 101–250 Mid Cap, 251+ Small Cap) and 100% dynamic ISIN resolution.</li>
-<li><strong>Local Archival:</strong> Disclosure snapshots and audit CSVs are persisted under <code>data/raw_disclosures/YYYY_MM/</code> for full auditability.</li>
+<li><strong>🔄 Live AMFI Direct-Growth Sync:</strong> Pulls and deduplicates all unique Direct-Growth schemes from AMFI's live <code>NAVAll.txt</code> (capturing newly launched funds automatically).</li>
+<li><strong>🌐 Automated Monthly Holdings (All 55+ AMCs) &amp; Live MFAPI Metrics:</strong> Dynamically downloads real monthly AMC portfolio disclosures across all available Indian AMCs (zero hardcoded AMC list), computes live scheme AUMs, and fetches live <code>scheme_age_years</code>, <code>sharpe_ratio</code>, <code>sortino_ratio</code>, <code>downside_capture_ratio</code>, <code>information_ratio</code>, 3Y/5Y rolling outperformance vs Nifty 50, and passive <code>tracking_error_pct</code> via <code>api.mfapi.in</code>.</li>
+<li><strong>☁️ Append-Only Deduped SQLite DB + Google Drive Sync:</strong> Stores monthly disclosure rows in <code>data/amc_disclosures.db</code> with a row-level <code>UNIQUE(year_month, scheme_code, isin)</code> key (new months append cleanly, duplicates dedupe at row level) and auto-syncs <code>amc_disclosures.db</code> to Google Drive alongside <code>investiq_backup.db</code>.</li>
 </ul>
 </div>
 </div>
@@ -160,15 +211,14 @@ Click <em>"Download All Disclosures"</em> to automatically ingest official month
 <div class="guide-step">
 <div class="guide-badge">2</div>
 <div>
-<strong>Institutional Consensus & Hierarchy (Market Cap → Sector → Stock):</strong><br/>
-Explore institutional conviction across Large Cap, Mid Cap, Small Cap, and Flexi/Multi Cap schemes. 
-Every stock is aggregated via <strong>ISIN</strong> with transparent conviction metrics:
+<strong>Executive KPI Banner &amp; 23 Canonical SEBI Categories:</strong><br/>
+Use the global <strong>🎯 Fund Category (Multi-Select)</strong> at the top to filter the KPI Banner and all 4 tabs consistently (keeping <strong>Flexi-Cap</strong>, <strong>Multi-Cap</strong>, <strong>Large &amp; Mid-Cap</strong>, <strong>Value/Contra</strong>, <strong>Focused</strong>, <strong>ELSS</strong>, <strong>Sectoral/Thematic</strong>, <strong>7 Debt</strong>, <strong>5 Hybrid</strong>, and <strong>Index/ETF</strong> distinct with inline one-liner descriptions):
 <ul style="margin:6px 0 0 16px; padding:0; line-height:1.5;">
-<li><strong>Filter Category Selector:</strong> Filter consensus dynamically by fund peer group (Large Cap, Mid Cap, Small Cap, etc.) right beside the sector filter to see category-specific conviction.</li>
-<li><strong>Confidence Score (C<sub>s</sub>):</strong> Percentage of active mutual funds in the benchmark cohort holding the stock.</li>
-<li><strong>Average Across All Funds:</strong> Mean portfolio weight across all schemes in the cohort (including 0% for non-holders).</li>
-<li><strong>Conviction Weight:</strong> Mean allocation calculated strictly among schemes actively holding the stock.</li>
-<li><strong>Summary Deep-Dive Dashboard:</strong> Inspect individual scheme allocations for any stock via the <em>Scheme-Level Holding Inspector</em>, view top AMCs by Total Money Managed (AUM in ₹ Cr) and scheme count.</li>
+<li><strong>Mutual Funds Analyzed:</strong> Mutual funds with ingested monthly stock portfolios for the active month &amp; category (used as the denominator so schemes lacking holdings never dilute Confidence %).</li>
+<li><strong>Stocks Held by MFs:</strong> Total unique equities owned across those mutual funds.</li>
+<li><strong>MF Favorites You Don't Own:</strong> High-conviction stocks held by <strong>&ge; 50% of peer funds</strong> where your weight is <strong>0%</strong>.</li>
+<li><strong>Your Solo Picks:</strong> Stocks where you hold <strong>&gt; 3%</strong> of your portfolio, but <strong>&lt; 15% of mutual funds</strong> own them.</li>
+<li><strong>Top Buy Ideas:</strong> Subset of <em>MF Favorites You Don't Own</em> where mutual funds are also holding steady or increasing weight month-over-month (<strong>&Delta;W &ge; 0%</strong>).</li>
 </ul>
 </div>
 </div>
@@ -176,13 +226,11 @@ Every stock is aggregated via <strong>ISIN</strong> with transparent conviction 
 <div class="guide-step">
 <div class="guide-badge">3</div>
 <div>
-<strong>Month-over-Month Delta Tracking (Sentiment Engine):</strong><br/>
-Audits period-over-period institutional capital flow between snapshot month <code>T<sub>0</sub></code> and previous month <code>T<sub>-1</sub></code> with Fund Category filtering:
+<strong>Tab 1 (Institutional Consensus) &amp; Tab 2 (Monthly Fund Flow):</strong><br/>
+Inspect what mutual funds own today and how they are shifting capital month-over-month (<code>T<sub>0</sub></code> vs <code>T<sub>-1</sub></code>):
 <ul style="margin:6px 0 0 16px; padding:0; line-height:1.5;">
-<li><span class="pill-green">🚀 Accumulation:</span> Institutional buying and allocation increase (<strong>&Delta;W &gt; 0%</strong>).</li>
-<li><span class="pill-gray">⚪ Holding:</span> Allocation maintained steady within neutral band (<strong>&Delta;W &asymp; 0%</strong>).</li>
-<li><span class="pill-amber">🟡 Trimming:</span> Position trimmed, profit booking, or full exit (<strong>&Delta;W &lt; 0%</strong>).</li>
-<li><strong>Delta Threshold Cutoff:</strong> Filter chart by minimum absolute delta (5% delta, 10% delta, or custom min/max range) with up to 60 stocks displayed.</li>
+<li><strong>Tab 1 — Institutional Consensus:</strong> Top 15 Consensus Stocks chart, searchable Consensus Table, <em>Scheme-Level Holding Inspector</em> (Top 10 holding funds per stock), and Sector / SEBI Market Cap Tier macro breakdown.</li>
+<li><strong>Tab 2 — Monthly Fund Flow (MoM):</strong> Tracks <span class="pill-green">🚀 Aggressive Accumulation</span> (&Delta;W &gt; +0.5% &amp; &Delta;C &gt; +10%), <span class="pill-green">🟢 Modest Buying</span> (&Delta;W &gt; 0%), <span class="pill-amber">🟡 Profit Booking / Trimming</span> (&Delta;W &lt; 0%), and <span class="pill-red">🔴 Complete Exit</span>.</li>
 </ul>
 </div>
 </div>
@@ -190,13 +238,11 @@ Audits period-over-period institutional capital flow between snapshot month <cod
 <div class="guide-step">
 <div class="guide-badge">4</div>
 <div>
-<strong>Next Best Actions (Recommendations Engine):</strong><br/>
-Automated rule-based recommendations aligned to your selected Fund Category:
+<strong>Tab 3 — Portfolio Gap &amp; Action Plan:</strong><br/>
+Audits your personal holdings against institutional consensus using standard ISIN keys in one unified view:
 <ul style="margin:6px 0 0 16px; padding:0; line-height:1.5;">
-<li><strong>Intuitive Metric Strip:</strong> Clearly shows <code>Current User Weight</code>, <code>Target Weight</code>, integer <code>Buy Qty (+shares)</code>, and integer <code>Sell Qty (-shares)</code>.</li>
-<li><span class="pill-green">Buy Candidates:</span> High institutional conviction (&ge; 50%) with active accumulation where user holds 0%.</li>
-<li><span class="pill-amber">Trim Candidates:</span> Stocks where user is heavily overconcentrated (&gt; 8%) and institutions are trimming.</li>
-<li><span class="pill-red">Review Candidates:</span> Unbacked speculative stocks held by fewer than 10% of institutional funds.</li>
+<li><strong>Active Weight Difference Chart:</strong> Visualizes <code>Your Weight % &minus; MF Consensus Weight %</code> (Overweight &gt; +5%, Aligned -3% to +5%, Underweight &lt; -3%).</li>
+<li><strong>Prioritized Action Plan:</strong> Filterable action cards covering <strong>🟢 Buy Gaps</strong>, <strong>🟡 Trim Overweights</strong>, <strong>🔴 Review Unbacked (Solo Picks)</strong>, and <strong>🟣 Sector Rebalances</strong>.</li>
 </ul>
 </div>
 </div>
@@ -204,14 +250,28 @@ Automated rule-based recommendations aligned to your selected Fund Category:
 <div class="guide-step">
 <div class="guide-badge">5</div>
 <div>
-<strong>🎛️ Interactive Portfolio Rebalancing Simulator & Capital Engine:</strong><br/>
-Execute structured convergence of your personal portfolio towards institutional mutual fund standards across 4 ordered steps:
+<strong>Tab 4 — 🎛️ Interactive Portfolio Rebalancing Simulator &amp; Capital Engine:</strong><br/>
+Follow the 4-step simulator workflow to align your portfolio with institutional consensus:
 <ul style="margin:6px 0 0 16px; padding:0; line-height:1.5;">
-<li><strong>1️⃣ Fund Category Filter:</strong> Target specific fund peer groups (Large Cap, Mid Cap, Small Cap, Flexi Cap, All).</li>
-<li><strong>2️⃣ Institutional AUM Cohort:</strong> Benchmark dynamically against Top 10 Mega-Whales, Top 20, Top 30, Top 50, or All Schemes.</li>
-<li><strong>3️⃣ Target Alignment Intensity (%):</strong> Slide between 10% to 100% convergence.</li>
-<li><strong>4️⃣ Capital Deployment Strategy:</strong> Fresh Capital Injection (Zero Selling), Self-Funding (Trim to Buy), or Hybrid.</li>
-<li><strong>Clean Integer Quantities:</strong> All share quantities and rupee amounts across cards, metrics, and execution sheets are converted to neat integer numbers without decimal clutter.</li>
+<li><strong>1️⃣ Fund Category (Multi-Select):</strong> Inherits your global categories (or override for the simulation).</li>
+<li><strong>2️⃣ Institutional Benchmark Cohort &amp; Top-N Selector:</strong> Choose between the <strong>Deterministic Screening Funnel (Recommended)</strong> or <strong>Raw AUM Ranking</strong>, pick <strong>Top 10 (Default)</strong> / Top 20 / Top 30 / Top 50 / All, and optionally toggle the <strong>&lt;30% Pairwise Overlap Guardrail</strong>.</li>
+<li><strong>3️⃣ Target Alignment Intensity (%):</strong> Slide between <strong>10% to 100% convergence</strong> toward the selected cohort's consensus weights.</li>
+<li><strong>4️⃣ Capital Deployment Strategy:</strong> Choose <strong>💰 Fresh Capital Injection (Zero Selling)</strong>, <strong>💼 Self-Funding (Trim Overweights)</strong>, or <strong>⚖️ Hybrid</strong>, then export the Broker-Ready Trade Orders CSV (<code>Current Qty + Qty Change = Target Qty</code>).</li>
+</ul>
+</div>
+</div>
+
+<div class="guide-step">
+<div class="guide-badge">6</div>
+<div>
+<strong>🔻 How Top N Schemes Are Selected (5-Stage Screening Funnel):</strong><br/>
+Inspect the visual tapered funnel inside <em>🔻 Inspect Top-N Mutual Fund Screening Funnel</em> (default <code>Top N = 10</code> per SEBI category, with configurable per-category overrides):
+<ul style="margin:6px 0 0 16px; padding:0; line-height:1.5;">
+<li><strong>1. Plan &amp; Size Hygiene:</strong> Keeps only <code>Direct</code> plans with <code>AUM &ge; ₹100 Cr</code> and <code>Manager Tenure &ge; 3 yrs</code>. Established funds (&ge; 7 yrs) with a documented team/model process pass with a <strong>⚠️ Watch (&lt;3y tenure)</strong> Manager Stability badge instead of <strong>✅ Stable (&ge;3y)</strong>.</li>
+<li><strong>2. Category Rules &amp; Vintage:</strong> Enforces SEBI category rules — Core Equity &ge; 5 yrs, Small-Cap AUM &le; ₹25,000 Cr &amp; 50% liquidation &le; 30 days, Large-Cap closet-indexer filter (active share &lt; 50% &amp; TER &gt; 0.80%), Focused top-10 concentration &le; 65%, Debt credit safety (AAA/Sov &ge; 95%), and Passive tracking error &le; 0.25%.</li>
+<li><strong>3. Risk &amp; Cost Pruning:</strong> Prunes high downside-capture Equity/Hybrid funds and expensive Debt/Passive funds <em>only</em> when survivors exceed <code>Top N</code> (dynamic survivor floor).</li>
+<li><strong>4. Composite Score &amp; Top-N Cut:</strong> Computes 0–100 within-category percentile ranks using category-specific weighted formulas (5Y/3Y rolling outperformance, Information Ratio, Sortino, Downside Capture, TER, YTM, Tracking Error) and selects the Top N. If fewer than N survive, hard safety rules are never relaxed and Target Status flags <strong>⚠️ Shortfall</strong>.</li>
+<li><strong>5. Portfolio Overlap Guardrail (&lt;30%):</strong> Optional final stage that greedily keeps equity funds with <strong>&lt; 30% pairwise stock overlap</strong>, promoting the next-highest-scoring candidate when a duplicate is dropped.</li>
 </ul>
 </div>
 </div>
@@ -224,30 +284,29 @@ Execute structured convergence of your personal portfolio towards institutional 
         st.markdown(guide_html, unsafe_allow_html=True)
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Step 1: Adhoc Trigger & Data Ingestion Bar
+# Section 1: Asset Management Companies (AMC) Disclosure Data Ingestion
 # ─────────────────────────────────────────────────────────────────────────────
-st.markdown('<div class="section-hdr">📥 Step 1: AMC Disclosure Downloader & Data Ingestion</div>', unsafe_allow_html=True)
+st.markdown('<div class="section-hdr">📥 Asset Management Companies (AMC) Disclosure Data Ingestion</div>', unsafe_allow_html=True)
 
-ingest_col1, ingest_col2, ingest_col3 = st.columns([2, 1.2, 1.2])
+ingest_col1, ingest_col2, ingest_col3 = st.columns([2, 1.1, 1.4])
 
 with ingest_col1:
     st.caption(
-        "Downloads and ingests institutional portfolio disclosures for all major Indian AMCs — "
-        "HDFC, ICICI Pru, SBI, Mirae, Axis, Kotak, Nippon India, DSP, UTI, Aditya Birla SL, Franklin, PPFAS, Quant, Canara Robeco, Tata, and Motilal Oswal. "
-        "Covers Large Cap, Mid Cap, Small Cap, Flexi Cap, ELSS, and Thematic/Sectoral funds."
+        "Automated non-destructive sync for live AMFI Direct-Growth schemes, monthly AMC portfolio disclosures, "
+        "MFAPI quantitative metrics, append-only deduped SQLite storage (`amc_disclosures.db`), and Google Drive backup."
     )
     btn_col1, btn_col2, btn_col3 = st.columns(3)
     with btn_col1:
-        if st.button("⬇️ Download All Disclosures", type="primary", width="stretch",
-                     help="Ingest portfolio holdings for 45+ schemes across all SEBI categories (Large/Mid/Small/Flexi/ELSS/Sectoral) for T0 + T-1 periods"):
-            with st.spinner("📡 Downloading AMFI scheme master & ingesting portfolio disclosures for all Indian AMCs..."):
-                res = MFDisclosureService.seed_default_disclosures(overwrite=True)
-                cats = ", ".join(res.get('categories_covered', [])[:4])
-                amcs = len(res.get('amcs_covered', []))
+        if st.button("🔄 Sync Live AMFI & Disclosures", type="primary", width="stretch",
+                     help="Non-destructive sync: pulls live AMFI schemes, automated monthly holdings, live MFAPI metrics, dedupes into amc_disclosures.db, and backs up to Google Drive"):
+            with st.spinner("📡 Syncing live AMFI schemes, disclosures, MFAPI metrics & Google Drive backup..."):
+                res = MFDisclosureService.sync_live_amfi_and_disclosures()
                 st.success(
-                    f"✅ Ingested **{res['schemes_count']} schemes** across **{amcs} AMCs** "
-                    f"({res['holdings_count']} equity positions) | Categories: {cats}... | "
-                    f"Snapshots: {', '.join(res['snapshots'])}"
+                    f"✅ Synced **+{res['amfi_added']} new AMFI schemes** (Total DB: **{res['amfi_total_db']}**) | "
+                    f"Live holdings: **{res['live_holdings_schemes']} schemes** | "
+                    f"MFAPI metrics: **{res['metrics_updated']}** | "
+                    f"Deduped DB rows: **{res['amc_db_total_rows']:,}** | "
+                    f"GDrive: **{res['gdrive_status']}**"
                 )
                 st.rerun()
 
@@ -261,65 +320,59 @@ with ingest_col1:
 
     with btn_col3:
         if st.button("📋 Refresh AMFI Scheme List", width="stretch",
-                     help="Fetch fresh AMFI NAVAll.txt to update the complete scheme master (15,000+ schemes)"):
+                     help="Fetch fresh AMFI NAVAll.txt to update the complete scheme master (14,500+ rows)"):
             with st.spinner("📡 Fetching AMFI scheme master from amfiindia.com..."):
-                # Force refresh cache
                 cache_path = __import__('pathlib').Path(__file__).resolve().parent.parent / "data" / "amfi_scheme_master.json"
                 if cache_path.exists():
                     cache_path.unlink()
                 summary = MFDisclosureService.get_amfi_scheme_summary()
                 st.success(
-                    f"✅ AMFI Scheme Master refreshed: **{summary.get('total', 0):,} total schemes**, "
-                    f"**{summary.get('equity_count', 0):,} equity-oriented schemes** across all Indian AMCs"
+                    f"✅ AMFI Scheme Master refreshed: **{summary.get('total', 0):,} total rows**, "
+                    f"**{summary.get('equity_count', 0):,} equity-oriented rows** across all Indian AMCs"
                 )
                 st.rerun()
 
 with ingest_col2:
+    available_snaps = MFConsensusEngine.get_snapshots()
+    # Automatically ensure initial disclosure data exists on first launch
+    if not available_snaps:
+        MFDisclosureService.seed_default_disclosures(overwrite=False)
+        available_snaps = MFConsensusEngine.get_snapshots()
+
+    latest_3_default = [s[1] for s in MFDisclosureService.get_latest_disclosure_months(3)]
+    snap_options = [s["month_str"] for s in available_snaps] if available_snaps else latest_3_default
+
     def format_snap_label(s_str):
         try:
             dt = datetime.strptime(s_str, "%Y-%m")
-            label = dt.strftime("%B %Y") + f" ({s_str})"
-            return label
+            return dt.strftime("%B %Y") + f" ({s_str})"
         except Exception:
             return s_str
-
-    available_snaps = MFConsensusEngine.get_snapshots()
-    latest_3_default = [s[1] for s in MFDisclosureService.get_latest_disclosure_months(3)]
-    latest_expected_month = latest_3_default[0]
-    existing_months = [s["month_str"] for s in available_snaps] if available_snaps else []
-
-    # Automatically ensure at least 3 latest months are seeded AND that the latest calendar disclosure month (e.g. October 2026) is present
-    if not available_snaps or len(available_snaps) < 3 or (latest_expected_month not in existing_months):
-        with st.spinner(f"📡 New monthly disclosure period detected ({format_snap_label(latest_expected_month)}). Updating institutional disclosures..."):
-            MFDisclosureService.seed_default_disclosures(overwrite=True)
-            available_snaps = MFConsensusEngine.get_snapshots()
-
-    snap_options = [s["month_str"] for s in available_snaps] if available_snaps else latest_3_default
-
-    def format_snap_dropdown(s_str):
-        base = format_snap_label(s_str)
-        if snap_options and s_str == snap_options[0]:
-            return f"🟢 {base} — Latest SEBI Disclosure"
-        return base
 
     selected_snapshot = st.selectbox(
         "📅 Snapshot Period",
         options=snap_options,
         index=0,
-        format_func=format_snap_dropdown,
-        help="Select disclosure month (Indian mutual funds disclose holdings monthly by the 10th under SEBI guidelines, e.g. October 2026)"
+        format_func=format_snap_label,
+        help="Select disclosure month (Indian mutual funds disclose holdings monthly)"
     )
 
 with ingest_col3:
-    cat_options = ["Large Cap", "Mid Cap", "Small Cap", "Flexi/Multi Cap", "ELSS", "Thematic/Sectoral"]
-    selected_cats_multi = st.multiselect(
-        "🎯 Fund Category",
-        options=cat_options,
+    selected_categories = st.multiselect(
+        "🎯 Fund Category (Multi-Select)",
+        options=list(SEBI_CATEGORY_DESCRIPTIONS.keys()),
         default=[],
-        placeholder="All Categories (or select e.g. Large Cap + ELSS)",
-        help="Filter consensus by one or more SEBI fund peer groups (e.g. Large Cap + ELSS). Leave empty for All Categories."
+        placeholder="All Categories (e.g. Large-Cap, Flexi-Cap...)",
+        key="global_fund_category_multiselect",
+        help="Filters the KPI Banner and all 4 tabs consistently. Leave empty for All Categories.",
     )
-    selected_category = selected_cats_multi if selected_cats_multi else "All"
+    selected_category_filter = selected_categories if selected_categories else "All"
+    selected_category = ", ".join(selected_categories) if selected_categories else "All Categories"
+    if selected_categories:
+        for gc_cat in selected_categories[:2]:
+            st.caption(f"ℹ️ **{gc_cat}:** {get_category_description(gc_cat)}")
+        if len(selected_categories) > 2:
+            st.caption(f"ℹ️ *+{len(selected_categories) - 2} more categories selected*")
 
 # ─── AMFI Scheme Browser ────────────────────────────────────────────────────
 with st.expander("📊 AMFI Scheme Universe Browser (Live — All Indian MF Schemes)", expanded=False):
@@ -343,78 +396,11 @@ with st.expander("📊 AMFI Scheme Universe Browser (Live — All Indian MF Sche
         st.dataframe(cat_df, width="stretch", hide_index=True,
                      column_config={"Scheme Count": st.column_config.ProgressColumn("Scheme Count", format="%d", min_value=0, max_value=int(cat_df["Scheme Count"].max()))})
 
-        st.markdown("**Top AMCs by Total Money Managed:**")
-        amc_aum_list = MFDisclosureService.get_amc_aum_summary()
-        if amc_aum_list:
-            amc_df = pd.DataFrame(amc_aum_list)
-            st.dataframe(
-                amc_df,
-                width="stretch",
-                hide_index=True,
-                column_config={
-                    "AMC": st.column_config.TextColumn("AMC Name", width="medium"),
-                    "Total Money Managed (₹ Cr)": st.column_config.NumberColumn("Total Money Managed (₹ Cr)", format="₹%,d Cr"),
-                    "Scheme Count": st.column_config.NumberColumn("Scheme Count", format="%d")
-                }
-            )
-        else:
-            amc_df = pd.DataFrame(list(amfi_summary["by_amc"].items()), columns=["AMC", "Scheme Count"]).head(20)
-            st.dataframe(amc_df, width="stretch", hide_index=True)
+        st.markdown("**Top AMCs by Scheme Count:**")
+        amc_df = pd.DataFrame(list(amfi_summary["by_amc"].items()), columns=["AMC", "Scheme Count"]).head(20)
+        st.dataframe(amc_df, width="stretch", hide_index=True)
     else:
         st.info("Click **'Refresh AMFI Scheme List'** above to fetch the live scheme master from AMFI.")
-
-# ─── Securities & ISIN Universe Browser ─────────────────────────────────────
-with st.expander("🌐 Complete NSE/BSE Securities Master (5,900+ Stocks & ETFs — Zero Hardcoding)", expanded=False):
-    from services.securities_master_service import SecuritiesMasterService
-    sec_summary = SecuritiesMasterService.get_universe_summary()
-    
-    col_s1, col_s2, col_s3, col_s4, col_s5 = st.columns(5)
-    col_s1.metric("Total Securities", f"{sec_summary.get('total', 0):,}")
-    col_s2.metric("NSE Equities", f"{sec_summary.get('nse_listed', 0):,}")
-    col_s3.metric("ETFs Tracked", f"{sec_summary.get('etfs', 0):,}")
-    col_s4.metric("Large Cap (Rank 1-100)", f"{sec_summary.get('large_cap', 0):,}")
-    col_s5.metric("Mid Cap (Rank 101-250)", f"{sec_summary.get('mid_cap', 0):,}")
-    
-    sec_search_col, sec_btn_col = st.columns([4, 1])
-    with sec_search_col:
-        sec_query = st.text_input("🔍 Search Any Stock, ISIN, or Company Name in Universe", placeholder="e.g. BEL, HAL, INE263A01024, Zomato, Reliance...", key="sec_master_search")
-    with sec_btn_col:
-        st.write("")
-        st.write("")
-        if st.button("🔄 Sync with NSE", key="sync_nse_btn", width="stretch"):
-            with st.spinner("Syncing latest EQUITY_L.csv and ETFs from NSE..."):
-                SecuritiesMasterService.fetch_and_cache_nse_lists(force=True)
-                SecuritiesMasterService.load_master(force_reload=True)
-            st.success("Successfully synced with NSE!")
-            st.rerun()
-
-    if sec_query.strip():
-        search_results = SecuritiesMasterService.search(sec_query.strip(), limit=25)
-        if search_results:
-            res_df = pd.DataFrame(search_results)
-            st.dataframe(
-                res_df[["ticker", "isin", "name", "sector", "market_cap_tier", "market_cap_cr", "ltp"]].rename(
-                    columns={
-                        "ticker": "Ticker",
-                        "isin": "ISIN",
-                        "name": "Legal Company Name",
-                        "sector": "Sector / Industry",
-                        "market_cap_tier": "SEBI Cap Tier",
-                        "market_cap_cr": "Market Cap (₹ Cr)",
-                        "ltp": "LTP (₹)"
-                    }
-                ),
-                width="stretch",
-                hide_index=True,
-                column_config={
-                    "Market Cap (₹ Cr)": st.column_config.NumberColumn(format="₹%,.0f Cr"),
-                    "LTP (₹)": st.column_config.NumberColumn(format="₹%.2f")
-                }
-            )
-        else:
-            st.info(f"No securities matched '{sec_query.strip()}'.")
-
-
 
 # Auto-seed if database is currently empty
 if not available_snaps:
@@ -423,15 +409,24 @@ if not available_snaps:
     st.rerun()
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Fetch Core Engine Datasets
+# Fetch Core Engine Datasets (Unified Global Snapshot + Category Filter)
 # ─────────────────────────────────────────────────────────────────────────────
 consensus_df = MFConsensusEngine.get_consensus_metrics(
     snapshot_month=selected_snapshot,
-    category_filter=selected_category
+    category_filter=selected_category_filter,
 )
-deltas_df = MFConsensusEngine.get_temporal_deltas(t0_month=selected_snapshot)
-gap_data = MFConsensusEngine.get_portfolio_gap_analysis()
-nba_actions = MFConsensusEngine.get_next_best_actions()
+deltas_df = MFConsensusEngine.get_temporal_deltas(
+    t0_month=selected_snapshot,
+    category_filter=selected_category_filter,
+)
+gap_data = MFConsensusEngine.get_portfolio_gap_analysis(
+    snapshot_month=selected_snapshot,
+    category_filter=selected_category_filter,
+)
+nba_actions = MFConsensusEngine.get_next_best_actions(
+    snapshot_month=selected_snapshot,
+    category_filter=selected_category_filter,
+)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Executive KPI Banner Strip
@@ -445,30 +440,29 @@ unbacked_count = len(gap_data.get("unbacked", []))
 buy_candidates_count = len([a for a in nba_actions if a["type"] == "Buy Candidate"])
 
 kpi_strip = [
-    (str(total_schemes_count), "Schemes Tracked"),
-    (str(stocks_in_consensus), "Consensus Stocks"),
-    (str(misses_count), "Institutional Misses"),
-    (str(unbacked_count), "Unbacked Bets"),
-    (str(buy_candidates_count), "Buy Candidates"),
+    (str(total_schemes_count), "Mutual Funds Analyzed", "with monthly portfolios"),
+    (str(stocks_in_consensus), "Stocks Held by MFs", "unique equities"),
+    (str(misses_count), "MF Favorites You Don't Own", "≥50% funds · 0% yours"),
+    (str(unbacked_count), "Your Solo Picks", ">3% yours · <15% funds"),
+    (str(buy_candidates_count), "Top Buy Ideas", "MF favorites gaining weight"),
 ]
 
-for col, (val, lbl) in zip([k1, k2, k3, k4, k5], kpi_strip):
+for col, (val, lbl, sub) in zip([k1, k2, k3, k4, k5], kpi_strip):
     col.markdown(
-        f'<div class="kpi-card"><div class="kpi-val">{val}</div><div class="kpi-lbl">{lbl}</div></div>',
+        f'<div class="kpi-card"><div class="kpi-val">{val}</div><div class="kpi-lbl">{lbl}</div><div class="kpi-sub">{sub}</div></div>',
         unsafe_allow_html=True,
     )
 
 st.write("")
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 5 INTERACTIVE TABS
+# 4 STREAMLINED INTERACTIVE TABS
 # ─────────────────────────────────────────────────────────────────────────────
-tab_consensus, tab_delta, tab_gap, tab_nba, tab_sim = st.tabs([
-    "🏛️ Institutional Consensus & Hierarchy",
-    "⏱️ Month-over-Month Delta (Sentiment)",
-    "🎯 Portfolio Gap & Alignment",
-    "⚡ Next Best Actions (Recommendations)",
-    "🎛️ Rebalancing Simulator"
+tab_consensus, tab_delta, tab_gap_action, tab_sim = st.tabs([
+    "🏛️ Institutional Consensus",
+    "⏱️ Monthly Fund Flow (MoM)",
+    "🎯 Portfolio Gap & Action Plan",
+    "🎛️ Rebalancing Simulator",
 ])
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -481,30 +475,21 @@ with tab_consensus:
     if consensus_df.empty:
         st.warning("No consensus data available for the selected filter. Click 'Fetch Latest Disclosures' above.")
     else:
-        c1, c2, c3, c4 = st.columns([1.2, 1.2, 1.2, 1.8])
+        c1, c2, c3 = st.columns([1.5, 1.5, 2])
         with c1:
-            tier_filter = st.selectbox("Filter Market Cap Tier", ["All Tiers"] + sorted(consensus_df["Market Cap Tier"].unique().tolist()) if not consensus_df.empty and "Market Cap Tier" in consensus_df.columns else ["All Tiers"], index=0)
+            tier_filter = st.selectbox("Filter Market Cap Tier", ["All Tiers"] + sorted(consensus_df["Market Cap Tier"].unique().tolist()), index=0)
         with c2:
-            all_sec = sorted(consensus_df["Sector"].unique().tolist()) if not consensus_df.empty and "Sector" in consensus_df.columns else []
+            all_sec = sorted(consensus_df["Sector"].unique().tolist())
             sec_filter = st.selectbox("Filter Sector", ["All Sectors"] + all_sec, index=0)
         with c3:
-            fund_cat_options = ["All Categories", "Large Cap", "Mid Cap", "Small Cap", "Flexi/Multi Cap", "ELSS", "Thematic/Sectoral"]
-            cat_filter = st.selectbox("Filter Category", fund_cat_options, index=0, key="cons_tab_cat_filter")
-        with c4:
             search_stock = st.text_input("🔍 Search Stock or ISIN", placeholder="Type Reliance, HDFC, BEL, INE...", key="cons_search")
 
-        # Dynamically evaluate consensus for selected category if specific category is selected
-        if cat_filter != "All Categories":
-            active_cons_df = MFConsensusEngine.get_consensus_metrics(snapshot_month=selected_snapshot, category_filter=cat_filter)
-        else:
-            active_cons_df = consensus_df.copy()
-
-        filtered_cons = active_cons_df.copy() if not active_cons_df.empty else consensus_df.copy()
-        if tier_filter != "All Tiers" and not filtered_cons.empty and "Market Cap Tier" in filtered_cons.columns:
+        filtered_cons = consensus_df.copy()
+        if tier_filter != "All Tiers":
             filtered_cons = filtered_cons[filtered_cons["Market Cap Tier"] == tier_filter]
-        if sec_filter != "All Sectors" and not filtered_cons.empty and "Sector" in filtered_cons.columns:
+        if sec_filter != "All Sectors":
             filtered_cons = filtered_cons[filtered_cons["Sector"] == sec_filter]
-        if search_stock.strip() and not filtered_cons.empty:
+        if search_stock.strip():
             q = search_stock.strip().upper()
             filtered_cons = filtered_cons[
                 filtered_cons["Ticker"].str.contains(q, case=False, na=False) |
@@ -522,11 +507,10 @@ with tab_consensus:
                 finally:
                     db_s.close()
                 if matched_stock:
-                    cat_label = " + ".join(selected_category) if isinstance(selected_category, list) else selected_category
                     st.info(
                         f"ℹ️ **{matched_stock.name} ({matched_stock.ticker})** is tracked in the Stock Universe "
                         f"(Sector: {matched_stock.sub_sector or 'General'}, MCap: ₹{matched_stock.market_cap or 0:,.0f} Cr), "
-                        f"but has **0% holding** across tracked mutual fund schemes in the **{cat_label}** category for **{selected_snapshot}**."
+                        f"but has **0% holding** across tracked mutual fund schemes in the **{selected_category}** category for **{selected_snapshot}**."
                     )
                 else:
                     st.info(f"No mutual fund holdings or universe stocks matched: **{search_stock.strip()}**")
@@ -535,8 +519,6 @@ with tab_consensus:
         top15_cons = filtered_cons.head(15).copy()
         if not top15_cons.empty:
             sorted_tickers = top15_cons["Ticker"].tolist()
-            cat_label = " + ".join(selected_category) if isinstance(selected_category, list) else selected_category
-            title_cat = cat_filter if cat_filter != 'All Categories' else cat_label
             cons_chart = (
                 alt.Chart(top15_cons)
                 .mark_bar(cornerRadiusTopRight=5, cornerRadiusBottomRight=5)
@@ -559,7 +541,7 @@ with tab_consensus:
                         "Schemes Holding:Q"
                     ]
                 )
-                .properties(height=max(380, len(top15_cons) * 26), title=f"Top Institutional Consensus Stocks — {title_cat} ({selected_snapshot})")
+                .properties(height=max(380, len(top15_cons) * 26), title=f"Top Institutional Consensus Stocks — {selected_category} ({selected_snapshot})")
             )
             st.altair_chart(cons_chart, width="stretch")
 
@@ -776,68 +758,8 @@ with tab_consensus:
             )
             st.altair_chart(tier_chart, width="stretch")
 
-        st.write("")
-
-        # ─── PART 3: Curated Institutional Signals & Outliers ─────────────────
-        st.markdown("#### 💡 High-Conviction Institutional Signals & Outliers")
-        sig_c1, sig_c2, sig_c3 = st.columns(3)
-
-        # 1. Top Conviction Bets (Highest Conviction Weight % when held)
-        with sig_c1:
-            top_conviction = display_cons.sort_values(by="Conviction Weight %", ascending=False).head(4)
-            st.markdown(
-                "<div style='background:rgba(59,130,246,0.06); padding:12px; border-radius:10px; border:1px solid rgba(59,130,246,0.2); min-height:220px;'>"
-                "<h5 style='margin:0 0 8px 0; color:#2563eb;'>🚀 Highest Conviction Overweights</h5>"
-                "<span style='font-size:0.8rem; color:#64748b;'>Funds holding these take massive active bets (highest weight inside holding funds):</span><br/><br/>",
-                unsafe_allow_html=True
-            )
-            for _, r in top_conviction.iterrows():
-                st.markdown(
-                    f"**{r['Ticker']}** ({r['Stock Name'][:18]}): **{r['Conviction Weight %']:.2f}%** conviction "
-                    f"<span style='font-size:0.8rem; color:#64748b;'>({r['Schemes Holding']} funds)</span>",
-                    unsafe_allow_html=True
-                )
-            st.markdown("</div>", unsafe_allow_html=True)
-
-        # 2. Universal Institutional Anchors (Highest Holding Schemes count)
-        with sig_c2:
-            top_breadth = display_cons.sort_values(by="Schemes Holding", ascending=False).head(4)
-            st.markdown(
-                "<div style='background:rgba(16,185,129,0.06); padding:12px; border-radius:10px; border:1px solid rgba(16,185,129,0.2); min-height:220px;'>"
-                "<h5 style='margin:0 0 8px 0; color:#10b981;'>🛡️ Universal Bedrock Stocks</h5>"
-                "<span style='font-size:0.8rem; color:#64748b;'>Held across the widest array of mutual funds as core institutional foundation:</span><br/><br/>",
-                unsafe_allow_html=True
-            )
-            for _, r in top_breadth.iterrows():
-                st.markdown(
-                    f"**{r['Ticker']}** ({r['Stock Name'][:18]}): **{r['Schemes Holding']}** schemes "
-                    f"<span style='font-size:0.8rem; color:#10b981; font-weight:600;'>({r['Peer Confidence %']:.0f}% confidence)</span>",
-                    unsafe_allow_html=True
-                )
-            st.markdown("</div>", unsafe_allow_html=True)
-
-        # 3. High-Growth Mid/Small-Cap Favorites
-        with sig_c3:
-            mid_small_favs = display_cons[display_cons["Market Cap Tier"].isin(["Mid Cap", "Small Cap"])].sort_values(by="Peer Confidence %", ascending=False).head(4)
-            st.markdown(
-                "<div style='background:rgba(245,158,11,0.06); padding:12px; border-radius:10px; border:1px solid rgba(245,158,11,0.2); min-height:220px;'>"
-                "<h5 style='margin:0 0 8px 0; color:#d97706;'>⚡ High-Confidence Mid & Small Caps</h5>"
-                "<span style='font-size:0.8rem; color:#64748b;'>Non-large caps commanding the strongest institutional consensus:</span><br/><br/>",
-                unsafe_allow_html=True
-            )
-            if not mid_small_favs.empty:
-                for _, r in mid_small_favs.iterrows():
-                    st.markdown(
-                        f"**{r['Ticker']}** ({r['Sector'][:16]}): **{r['Peer Confidence %']:.0f}%** confidence "
-                        f"<span style='font-size:0.8rem; color:#d97706;'>({r['Avg Weight All Funds %']:.2f}% avg wt)</span>",
-                        unsafe_allow_html=True
-                    )
-            else:
-                st.write("No mid/small cap stocks meeting criteria.")
-            st.markdown("</div>", unsafe_allow_html=True)
-
 # ─────────────────────────────────────────────────────────────────────────────
-# TAB 2: Month-over-Month Delta (Sentiment Engine)
+# TAB 2: Monthly Fund Flow (MoM)
 # ─────────────────────────────────────────────────────────────────────────────
 with tab_delta:
     t0_snap = deltas_df["T0_Month"].iloc[0] if not deltas_df.empty and "T0_Month" in deltas_df.columns else selected_snapshot
@@ -847,37 +769,19 @@ with tab_delta:
     st.markdown(f'<div class="section-hdr">Temporal Sentiment Engine: Month-over-Month Delta ({t0_display} vs {t1_display})</div>', unsafe_allow_html=True)
     st.caption(f"Measures fund manager sentiment shift between {t0_display} and {t1_display} through Weight Delta (ΔW) and Confidence Delta (ΔC).")
 
-    # Allow filtering by Fund Category in Delta Engine
-    d_hdr1, d_hdr2, d_hdr3 = st.columns([1.5, 1.5, 2])
-    with d_hdr1:
-        delta_cat_options = ["All", "Large Cap", "Mid Cap", "Small Cap", "Flexi/Multi Cap", "ELSS", "Thematic/Sectoral"]
-        selected_delta_cat = st.selectbox("🎯 Filter Fund Category", delta_cat_options, index=0, key="delta_fund_category_select")
-    with d_hdr2:
-        # 3 intuitive sentiment options as requested
-        sentiment_options = ["All", "Accumulation", "Holding", "Trimming"]
-        selected_sentiment = st.selectbox("📊 Sentiment Classification", sentiment_options, index=0, key="delta_sentiment_select")
-    with d_hdr3:
-        search_delta = st.text_input("🔍 Search Stock in Delta Engine", placeholder="Type stock name or ticker...", key="delta_search")
-
-    # Fetch category-filtered deltas if specified
-    if selected_delta_cat != "All":
-        active_deltas = MFConsensusEngine.get_temporal_deltas(t0_month=selected_snapshot, category_filter=selected_delta_cat)
-    else:
-        active_deltas = deltas_df.copy()
-
-    if active_deltas.empty:
+    if deltas_df.empty:
         st.info("At least two monthly disclosure snapshots are required for delta tracking. Click 'Fetch Latest Disclosures' to load disclosure data.")
     else:
-        filtered_deltas = active_deltas.copy()
+        d_c1, d_c2 = st.columns([1.5, 2])
+        with d_c1:
+            sentiment_options = ["All Sentiments", "Aggressive Accumulation", "Modest Buying", "Profit Booking / Trimming", "Complete Exit"]
+            selected_sentiment = st.selectbox("Filter Sentiment Classification", sentiment_options, index=0)
+        with d_c2:
+            search_delta = st.text_input("🔍 Search Stock in Delta Engine", placeholder="Type stock name or ticker...", key="delta_search")
 
-        # Apply 3-option sentiment filter
-        if selected_sentiment == "Accumulation":
-            filtered_deltas = filtered_deltas[filtered_deltas["Delta_Weight"] > 0.001]
-        elif selected_sentiment == "Trimming":
-            filtered_deltas = filtered_deltas[filtered_deltas["Delta_Weight"] < -0.001]
-        elif selected_sentiment == "Holding":
-            filtered_deltas = filtered_deltas[filtered_deltas["Delta_Weight"].abs() <= 0.001]
-
+        filtered_deltas = deltas_df.copy()
+        if selected_sentiment != "All Sentiments":
+            filtered_deltas = filtered_deltas[filtered_deltas["Sentiment"] == selected_sentiment]
         if search_delta.strip():
             q = search_delta.strip().upper()
             filtered_deltas = filtered_deltas[
@@ -885,49 +789,15 @@ with tab_delta:
                 filtered_deltas["Stock Name"].str.contains(q, case=False, na=False)
             ]
 
-        # ── Chart Controls: Stock Count & Threshold Cutoff ────────────────────
-        st.markdown("**Chart Customization & Delta Cutoff Threshold:**")
-        tc1, tc2 = st.columns([2, 2])
-        with tc1:
-            threshold_option = st.selectbox(
-                "Filter by Delta Threshold Cutoff",
-                ["All Moves (No Cutoff)", "5% Relative Delta (or ≥ 0.05% ΔW)", "10% Relative Delta (or ≥ 0.10% ΔW)", "High Impact (≥ 0.25% ΔW)", "Custom Range (Min & Max Delta)"],
-                index=0,
-                key="delta_threshold_option"
-            )
-        with tc2:
-            num_stocks_to_show = st.slider("Number of Stocks in Chart", min_value=10, max_value=60, value=30, step=5, key="delta_chart_stock_count")
-
-        chart_filtered = filtered_deltas.copy()
-        if threshold_option == "5% Relative Delta (or ≥ 0.05% ΔW)":
-            chart_filtered = chart_filtered[chart_filtered["Delta_Weight"].abs() >= 0.05]
-        elif threshold_option == "10% Relative Delta (or ≥ 0.10% ΔW)":
-            chart_filtered = chart_filtered[chart_filtered["Delta_Weight"].abs() >= 0.10]
-        elif threshold_option == "High Impact (≥ 0.25% ΔW)":
-            chart_filtered = chart_filtered[chart_filtered["Delta_Weight"].abs() >= 0.25]
-        elif threshold_option == "Custom Range (Min & Max Delta)":
-            min_d_val = float(filtered_deltas["Delta_Weight"].min()) if not filtered_deltas.empty else -1.0
-            max_d_val = float(filtered_deltas["Delta_Weight"].max()) if not filtered_deltas.empty else 1.0
-            min_cut, max_cut = st.slider(
-                "Select Delta Range (Between Min & Max ΔW pp)",
-                min_value=min_d_val,
-                max_value=max_d_val,
-                value=(min_d_val, max_d_val),
-                step=0.01,
-                format="%.2f"
-            )
-            chart_filtered = chart_filtered[(chart_filtered["Delta_Weight"] >= min_cut) & (chart_filtered["Delta_Weight"] <= max_cut)]
-
-        # Delta Bar Chart (Increased stocks count & dynamic cutoff)
-        half_n = max(5, num_stocks_to_show // 2)
+        # Delta Bar Chart (Top accumulation & trimming)
         top_deltas = pd.concat([
-            chart_filtered.nlargest(half_n, "Delta_Weight"),
-            chart_filtered.nsmallest(half_n, "Delta_Weight")
+            filtered_deltas.nlargest(8, "Delta_Weight"),
+            filtered_deltas.nsmallest(8, "Delta_Weight")
         ]).drop_duplicates().sort_values(by="Delta_Weight", ascending=False)
 
         if not top_deltas.empty:
             top_deltas["Delta_Trend"] = top_deltas["Delta_Weight"].apply(
-                lambda x: "Accumulation (Buying)" if x > 0.001 else ("Trimming (Selling)" if x < -0.001 else "Holding (Neutral)")
+                lambda x: "Accumulation (Buying)" if x > 0 else "Trimming (Selling)"
             )
             delta_chart = (
                 alt.Chart(top_deltas)
@@ -938,8 +808,8 @@ with tab_delta:
                     color=alt.Color(
                         "Delta_Trend:N",
                         scale=alt.Scale(
-                            domain=["Accumulation (Buying)", "Holding (Neutral)", "Trimming (Selling)"],
-                            range=["#16a34a", "#64748b", "#dc2626"]
+                            domain=["Accumulation (Buying)", "Trimming (Selling)"],
+                            range=["#16a34a", "#dc2626"]
                         ),
                         legend=alt.Legend(title="Trend", labelColor="#000", titleColor="#000")
                     ),
@@ -954,11 +824,9 @@ with tab_delta:
                         alt.Tooltip("Weight_T1:Q", format=".2f", title=f"{t1_snap} Wt %")
                     ]
                 )
-                .properties(height=max(280, len(top_deltas) * 22), title=f"Allocation Shift ({selected_delta_cat}): {t0_snap} vs {t1_snap} (ΔW)")
+                .properties(height=max(280, len(top_deltas) * 22), title=f"Allocation Shift: {t0_snap} vs {t1_snap} (ΔW)")
             )
             st.altair_chart(delta_chart, width="stretch")
-        else:
-            st.info("No stocks match the selected sentiment and threshold cutoff criteria.")
 
         # Styled Table with Sentiment Icons
         st.markdown(f"**Period-over-Period Delta & Sentiment Table ({t0_snap} vs {t1_snap}):**")
@@ -982,11 +850,11 @@ with tab_delta:
         )
 
 # ─────────────────────────────────────────────────────────────────────────────
-# TAB 3: Portfolio Gap & Alignment
+# TAB 3: Portfolio Gap & Action Plan (Unified Gap + Next Best Actions)
 # ─────────────────────────────────────────────────────────────────────────────
-with tab_gap:
-    st.markdown('<div class="section-hdr">Personal Portfolio Gap & Misalignment Engine</div>', unsafe_allow_html=True)
-    st.caption("Audits your personal holdings against mutual fund institutional consensus using standard ISIN keys.")
+with tab_gap_action:
+    st.markdown('<div class="section-hdr">🎯 Portfolio Gap & Action Plan</div>', unsafe_allow_html=True)
+    st.caption(f"Compares your personal holdings against institutional consensus ({selected_category}) with prioritized BUY, TRIM, REVIEW, and REBALANCE actions.")
 
     matched_full = gap_data.get("matched_df", pd.DataFrame())
     misses_df = gap_data.get("misses", pd.DataFrame())
@@ -995,88 +863,25 @@ with tab_gap:
     underweight_df = gap_data.get("underweight", pd.DataFrame())
 
     if matched_full.empty:
-        st.warning("No portfolio data found for comparison. Please upload holdings in the Holdings page or click 'Sync My Portfolio'.")
+        st.warning("No portfolio data found for comparison. Upload holdings in the Holdings page or click 'Sync My Portfolio'.")
     else:
-        # Category Pills Summary
-        g_c1, g_c2, g_c3, g_c4 = st.columns(4)
-        with g_c1:
-            st.markdown(f'<div class="kpi-card"><div class="kpi-val" style="color:#d97706;">{len(misses_df)}</div><div class="kpi-lbl">Institutional Misses</div></div>', unsafe_allow_html=True)
-        with g_c2:
-            st.markdown(f'<div class="kpi-card"><div class="kpi-val" style="color:#dc2626;">{len(unbacked_df)}</div><div class="kpi-lbl">Unbacked Bets</div></div>', unsafe_allow_html=True)
-        with g_c3:
-            st.markdown(f'<div class="kpi-card"><div class="kpi-val" style="color:#4f46e5;">{len(overweight_df)}</div><div class="kpi-lbl">Overbought (> +5%)</div></div>', unsafe_allow_html=True)
-        with g_c4:
-            st.markdown(f'<div class="kpi-card"><div class="kpi-val" style="color:#0284c7;">{len(underweight_df)}</div><div class="kpi-lbl">Underbought (< -3%)</div></div>', unsafe_allow_html=True)
-
-        st.write("")
-
-        # Section 1: Institutional Misses (Gaps)
-        st.markdown("#### 🎯 Institutional Misses (High Institutional Confidence, 0% in Your Portfolio)")
-        st.markdown(
-            "These quality stocks enjoy **&ge; 50-60% confidence** among peer mutual funds, "
-            "yet have zero allocation in your portfolio."
-        )
-        if misses_df.empty:
-            st.success("🎉 Excellent! You have no major institutional misses.")
-        else:
-            st.dataframe(
-                misses_df[[
-                    "Ticker", "Stock Name", "Sector", "Effective_Confidence %",
-                    "MF Consensus Weight %", "Conviction Weight %", "Delta_Weight", "Sentiment"
-                ]].head(12),
-                width="stretch",
-                hide_index=True,
-                column_config={
-                    "Effective_Confidence %": st.column_config.ProgressColumn("Peer Confidence %", format="%.0f%%", min_value=0, max_value=100),
-                    "MF Consensus Weight %": st.column_config.NumberColumn("Consensus Wt %", format="%.2f%%"),
-                    "Conviction Weight %": st.column_config.NumberColumn("Conviction Wt %", format="%.2f%%"),
-                    "Delta_Weight": st.column_config.NumberColumn("MoM ΔW", format="%+.2f"),
-                }
-            )
-
-        st.divider()
-
-        # Section 2: Unbacked Speculative Bets
-        st.markdown("#### ⚠️ Unbacked Bets (High User Weight, Low/Zero Institutional Backing)")
-        st.markdown(
-            "You have allocated significant capital (> 3-5%) into these stocks, but fewer than **10-15% of institutional funds** hold them."
-        )
-        if unbacked_df.empty:
-            st.info("No unbacked speculative bets detected in your portfolio.")
-        else:
-            st.dataframe(
-                unbacked_df[[
-                    "Ticker", "Stock Name", "User Weight %", "Confidence %", "Active Weight Diff", "Current Value"
-                ]],
-                width="stretch",
-                hide_index=True,
-                column_config={
-                    "User Weight %": st.column_config.NumberColumn("My Weight %", format="%.2f%%"),
-                    "Confidence %": st.column_config.NumberColumn("MF Confidence %", format="%.1f%%"),
-                    "Active Weight Diff": st.column_config.NumberColumn("Active Diff", format="%+.2f%%"),
-                    "Current Value": st.column_config.NumberColumn("Value (₹)", format="₹%.0f"),
-                }
-            )
-
-        st.divider()
-
-        # Section 3: Active Weight Difference (Overbought vs Underbought)
-        st.markdown("#### ⚖️ Active Weight Difference (User Weight % − MF Consensus Weight %)")
+        # 1. Active Weight Difference Chart (At-a-glance portfolio alignment)
+        st.markdown("#### ⚖️ Active Weight Difference (Your Weight % − MF Consensus Weight %)")
         owned_stocks = matched_full[matched_full["User Weight %"] > 0.05].copy()
         if not owned_stocks.empty:
             owned_stocks["Status_Group"] = owned_stocks["Active Weight Diff"].apply(
-                lambda x: "Overbought (> +5%)" if x > 5.0 else ("Underbought (< -3%)" if x < -3.0 else "Aligned (-3% to +5%)")
+                lambda x: "Overweight (> +5%)" if x > 5.0 else ("Underweight (< -3%)" if x < -3.0 else "Aligned (-3% to +5%)")
             )
             active_chart = (
                 alt.Chart(owned_stocks)
                 .mark_bar()
                 .encode(
-                    x=alt.X("Active Weight Diff:Q", title="Active Weight Difference (pp) [User Wt % - MF Wt %]"),
+                    x=alt.X("Active Weight Diff:Q", title="Active Weight Difference (pp) [Your Wt % - MF Wt %]"),
                     y=alt.Y("Ticker:N", sort="-x", title="Stock"),
                     color=alt.Color(
                         "Status_Group:N",
                         scale=alt.Scale(
-                            domain=["Overbought (> +5%)", "Aligned (-3% to +5%)", "Underbought (< -3%)"],
+                            domain=["Overweight (> +5%)", "Aligned (-3% to +5%)", "Underweight (< -3%)"],
                             range=["#6366f1", "#10b981", "#ef4444"]
                         ),
                         legend=alt.Legend(title="Status", labelColor="#000", titleColor="#000")
@@ -1086,7 +891,7 @@ with tab_gap:
                         "Stock Name:N",
                         "Ownership Category:N",
                         "Status_Group:N",
-                        alt.Tooltip("User Weight %:Q", format=".2f", title="User Wt %"),
+                        alt.Tooltip("User Weight %:Q", format=".2f", title="Your Wt %"),
                         alt.Tooltip("MF Consensus Weight %:Q", format=".2f", title="MF Consensus Wt %"),
                         alt.Tooltip("Active Weight Diff:Q", format="+.2f", title="Active Diff (pp)")
                     ]
@@ -1095,132 +900,141 @@ with tab_gap:
             )
             st.altair_chart(active_chart, width="stretch")
 
-# ─────────────────────────────────────────────────────────────────────────────
-# TAB 4: Next Best Actions (Recommendations)
-# ─────────────────────────────────────────────────────────────────────────────
-with tab_nba:
-    st.markdown('<div class="section-hdr">⚡ Next Best Action (NBA) Recommendation Engine</div>', unsafe_allow_html=True)
-    st.caption("Automated rule-based recommendations prioritized by institutional conviction, trimming signals, and risk concentration.")
+        st.divider()
 
-    # Alignment based on Fund Category Selection
-    nba_col1, nba_col2 = st.columns([1.8, 2.2])
-    with nba_col1:
-        nba_cat_options = ["All Categories", "Large Cap", "Mid Cap", "Small Cap", "Flexi/Multi Cap", "ELSS", "Thematic/Sectoral"]
-        selected_nba_cat = st.selectbox("🎯 Target Fund Category Alignment", nba_cat_options, index=0, key="nba_cat_selection", help="Align stock actions against specific fund peer groups.")
-    with nba_col2:
-        st.write("")
-        st.caption(f"Recommendations aligned against **{selected_nba_cat}** institutional consensus.")
+        # 2. Unified Prioritized Action Plan (No duplication between Gap & NBA)
+        st.markdown("#### ⚡ Prioritized Action Plan")
+        if not nba_actions:
+            st.success("🎉 Your portfolio is well-aligned with institutional mutual fund consensus!")
+        else:
+            buys = [a for a in nba_actions if a["type"] == "Buy Candidate"]
+            trims = [a for a in nba_actions if a["type"] == "Trim Candidate"]
+            reviews = [a for a in nba_actions if a["type"] == "Review Candidate"]
+            rebalances = [a for a in nba_actions if a["type"] == "Sector Rebalance"]
 
-    active_nba_cat = None if selected_nba_cat == "All Categories" else selected_nba_cat
-    current_nba_actions = MFConsensusEngine.get_next_best_actions(snapshot_month=selected_snapshot, category_filter=active_nba_cat)
+            nba_filter = st.radio(
+                "Filter Actions",
+                [
+                    f"All Actions ({len(nba_actions)})",
+                    f"🟢 Buy Gaps ({len(buys)})",
+                    f"🟡 Trim Overweights ({len(trims)})",
+                    f"🔴 Review Unbacked ({len(reviews)})",
+                    f"🟣 Sector Rebalance ({len(rebalances)})",
+                ],
+                horizontal=True,
+                key="unified_action_filter",
+            )
 
-    if not current_nba_actions:
-        st.info(f"No active recommendations generated for {selected_nba_cat}. Your portfolio is well-aligned with mutual fund consensus!")
-    else:
-        # Category count badges
-        buys = [a for a in current_nba_actions if a["type"] == "Buy Candidate"]
-        trims = [a for a in current_nba_actions if a["type"] == "Trim Candidate"]
-        reviews = [a for a in current_nba_actions if a["type"] == "Review Candidate"]
-        rebalances = [a for a in current_nba_actions if a["type"] == "Sector Rebalance"]
+            display_actions = nba_actions
+            if "Buy Gaps" in nba_filter:
+                display_actions = buys
+            elif "Trim Overweights" in nba_filter:
+                display_actions = trims
+            elif "Review Unbacked" in nba_filter:
+                display_actions = reviews
+            elif "Sector Rebalance" in nba_filter:
+                display_actions = rebalances
 
-        nba_filter = st.radio(
-            "Filter Actions by Type",
-            ["All Recommendations", f"🟢 Buy Candidates ({len(buys)})", f"🟡 Trim Candidates ({len(trims)})", f"🔴 Review Candidates ({len(reviews)})", f"🟣 Sector Rebalances ({len(rebalances)})"],
-            horizontal=True
-        )
-
-        display_actions = current_nba_actions
-        if "Buy Candidates" in nba_filter:
-            display_actions = buys
-        elif "Trim Candidates" in nba_filter:
-            display_actions = trims
-        elif "Review Candidates" in nba_filter:
-            display_actions = reviews
-        elif "Sector Rebalances" in nba_filter:
-            display_actions = rebalances
-
-        for act in display_actions:
-            color = act["color"]
-            badge_text = act["badge"]
-            ticker = act["ticker"]
-            stock_name = act["stock_name"]
-            sector = act["sector"]
-            reason = act["reason"]
-            u_wt = act.get("user_weight", 0.0)
-            t_wt = act.get("target_weight", 0.0)
-            b_qty = int(act.get("buy_qty", 0))
-            s_qty = int(act.get("sell_qty", 0))
-
-            badge_pill = f'<span style="background:{color}22; color:{color}; border:1px solid {color}; border-radius:6px; padding:3px 8px; font-size:0.78rem; font-weight:800; margin-right:8px;">{badge_text}</span>'
-            
-            # Intuitive summary metric badges
-            buy_badge = f'<span style="background:rgba(22,163,74,0.12); color:#16a34a; border:1px solid rgba(22,163,74,0.3); border-radius:6px; padding:3px 8px; font-weight:700;">+{b_qty:,} shares</span>' if b_qty > 0 else '<span style="color:#94a3b8;">0</span>'
-            sell_badge = f'<span style="background:rgba(220,38,38,0.12); color:#dc2626; border:1px solid rgba(220,38,38,0.3); border-radius:6px; padding:3px 8px; font-weight:700;">-{s_qty:,} shares</span>' if s_qty > 0 else '<span style="color:#94a3b8;">0</span>'
-
-            with st.container(border=True):
-                c_top1, c_top2 = st.columns([3.2, 1.2])
-                with c_top1:
-                    badge_styled = f":green[{badge_text}]" if "Buy" in badge_text else (":red[{badge_text}]" if "Trim" in badge_text or "Sell" in badge_text else f":blue[{badge_text}]")
-                    st.markdown(f"#### {badge_styled} &nbsp; **{ticker}** · *{stock_name}*")
-                with c_top2:
-                    st.markdown(f"<div style='text-align:right;'><span class='pill-gray'>{sector}</span></div>", unsafe_allow_html=True)
-
-                st.markdown(f"<div style='color:#334155; font-size:0.92rem; margin-bottom:8px;'>{reason}</div>", unsafe_allow_html=True)
-
-                m1, m2, m3, m4 = st.columns(4)
-                m1.metric("Current User Weight", f"{u_wt:.1f}%")
-                m2.metric("Target Weight", f"{t_wt:.1f}%")
-                m3.metric("Buy Quantity", f"+{b_qty:,} shs" if b_qty > 0 else "0")
-                m4.metric("Sell Quantity", f"-{s_qty:,} shs" if s_qty > 0 else "0")
+            for act in display_actions:
+                color = act["color"]
+                badge_pill = f'<span style="background:{color}22; color:{color}; border:1px solid {color}; border-radius:6px; padding:3px 8px; font-size:0.78rem; font-weight:800; margin-right:8px;">{act["badge"]}</span>'
+                st.markdown(
+                    f"""
+                    <div class="action-card" style="border-left: 5px solid {color};">
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                            <div>
+                                {badge_pill}
+                                <strong style="font-size:1.02rem; color:#1e293b;">{act['ticker']}</strong>
+                                <span style="color:#64748b; font-size:0.88rem;">({act['stock_name']})</span>
+                            </div>
+                            <div><span class="pill-gray">{act['sector']}</span></div>
+                        </div>
+                        <div style="color:#334155; font-size:0.9rem; margin-top:4px; line-height:1.45;">
+                            {act['reason']}
+                        </div>
+                        <div style="margin-top:8px; font-size:0.82rem; color:#64748b;">
+                            <strong>Your Weight:</strong> {act['user_weight']:.1f}% &nbsp;|&nbsp;
+                            <strong>MF Consensus:</strong> {act['mf_weight']:.1f}% &nbsp;|&nbsp;
+                            <strong>Confidence:</strong> {act['confidence']:.0f}%
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
 
 # ─────────────────────────────────────────────────────────────────────────────
-# TAB 5: Interactive Rebalancing Simulator
+# TAB 4: Interactive Rebalancing Simulator
 # ─────────────────────────────────────────────────────────────────────────────
 with tab_sim:
     st.markdown('<div class="section-hdr">🎛️ Interactive Portfolio Rebalancing Simulator</div>', unsafe_allow_html=True)
-    st.caption("Simulate aligning your personal portfolio with institutional mutual fund consensus across AUM cohorts, modeling capital injection, trimming, and actionable trade orders.")
+    st.caption("Simulate aligning your personal portfolio with institutional mutual fund consensus across Top-N cohorts, modeling capital injection, trimming, and actionable trade orders.")
 
-    # ── 4-STEP CONTROLS STRIP ────────────────────────────────────────────────
+    # ── STEP 1–4: Top Controls Strip ────────────────────────────────────────
     sim_col1, sim_col2 = st.columns([1.8, 2.2])
 
     with sim_col1:
         st.markdown("**1️⃣ Fund Category (Multi-Select):**")
-        sim_cat_options = ["Large Cap", "Mid Cap", "Small Cap", "Flexi/Multi Cap", "ELSS", "Thematic/Sectoral"]
-        chosen_sim_cats = st.multiselect(
+        sim_categories = st.multiselect(
             "Select Fund Categories",
-            options=sim_cat_options,
-            default=[],
-            key="sim_category_choice",
-            placeholder="All Categories (or select e.g. Large Cap + ELSS...)",
-            help="Select one or more fund categories to benchmark against (e.g. Large Cap + ELSS, Mid Cap + Large Cap). Leave empty for All Categories."
+            options=list(SEBI_CATEGORY_DESCRIPTIONS.keys()),
+            default=selected_categories,
+            placeholder="All Categories (or select e.g. Large-Cap + ELSS...)",
+            key="sim_fund_category_multiselect",
+            help="Filter the benchmark mutual fund universe by one or more SEBI categories. Leave empty for All Categories.",
         )
-        active_sim_cat = chosen_sim_cats if chosen_sim_cats else None
-        chosen_sim_cat = " + ".join(chosen_sim_cats) if chosen_sim_cats else "All Categories"
+        if sim_categories:
+            for sc_cat in sim_categories[:3]:
+                st.caption(f"ℹ️ **{sc_cat}:** {get_category_description(sc_cat)}")
+            if len(sim_categories) > 3:
+                st.caption(f"ℹ️ *+{len(sim_categories) - 3} more categories selected*")
 
-        st.markdown("**2️⃣ Institutional Benchmark AUM Cohort:**")
+        st.markdown("**2️⃣ Institutional Benchmark Cohort & Top-N Selector:**")
+        sel_method_label = st.radio(
+            "Top-N Scheme Selection Method",
+            options=["Deterministic Screening Funnel (Recommended)", "Raw AUM Ranking"],
+            index=0,
+            horizontal=True,
+            key="sim_selection_method",
+            help="Screening Funnel applies Gate 0-4 (Direct-only, vintage, risk/cost pruning, composite score, optional overlap guardrail).",
+        )
+        selection_mode = "funnel" if "Funnel" in sel_method_label else "aum"
+
         cohort_options = [
-            "Top 10 Schemes by AUM (Mega-Whales)",
-            "Top 20 Schemes by AUM",
-            "Top 30 Schemes by AUM",
-            "Top 50 Schemes by AUM",
+            "Top 10 Schemes (Default)",
+            "Top 20 Schemes",
+            "Top 30 Schemes",
+            "Top 50 Schemes",
             "All Schemes (Full Universe)"
         ]
         chosen_cohort = st.selectbox(
-            "Select AUM Cohort",
+            "Select Top-N Cohort",
             options=cohort_options,
             index=0,
             key="sim_aum_cohort_choice",
-            help="Select institutional fund universe by size. Top funds manage the largest pools of capital in India."
+            help="Select how many top-ranked mutual fund schemes to benchmark against."
         )
 
         cohort_map = {
-            "Top 10 Schemes by AUM (Mega-Whales)": 10,
-            "Top 20 Schemes by AUM": 20,
-            "Top 30 Schemes by AUM": 30,
-            "Top 50 Schemes by AUM": 50,
+            "Top 10 Schemes (Default)": 10,
+            "Top 20 Schemes": 20,
+            "Top 30 Schemes": 30,
+            "Top 50 Schemes": 50,
             "All Schemes (Full Universe)": None
         }
         selected_top_n = cohort_map[chosen_cohort]
+
+        apply_overlap_gate = False
+        if selection_mode == "funnel" and selected_top_n is not None:
+            apply_overlap_gate = st.checkbox(
+                "Enable Gate 4: <30% Pairwise Stock Overlap Guardrail",
+                value=False,
+                key="sim_gate4_overlap",
+                help="Greedily replaces high-overlap duplicate equity schemes with the next-highest-scoring candidate.",
+            )
+
+    sim_cat_filter = sim_categories if sim_categories else "All"
+    sim_cat_label = ", ".join(sim_categories) if sim_categories else "All Categories"
+    cohort_short_name = chosen_cohort.split('(')[0].strip()
 
     with sim_col2:
         st.markdown("**3️⃣ Target Institutional Alignment Intensity (%):**")
@@ -1235,67 +1049,68 @@ with tab_sim:
             help="What percentage of institutional consensus allocation to blend into your portfolio. 100% represents complete convergence."
         )
         alignment_intensity = float(alignment_pct) / 100.0
-        cohort_short_name = chosen_cohort.split('(')[0].strip()
+        st.caption(f"Modeling **{alignment_pct}% convergence** towards **{sim_cat_label} ({cohort_short_name} · {'5-Gate Funnel' if selection_mode == 'funnel' else 'Raw AUM'})**.")
+
+        # Probe baseline fresh capital required for Zero Selling / Pure Buy
+        probe_results = MFConsensusEngine.simulate_rebalance(
+            alignment_intensity=alignment_intensity,
+            rebalance_mode="fresh_injection",
+            snapshot_month=selected_snapshot,
+            top_n_aum=selected_top_n,
+            selection_mode=selection_mode,
+            apply_overlap_guardrail=apply_overlap_gate,
+            category_filter=sim_cat_filter,
+        )
+        rec_min_capital = probe_results.get("min_capital_for_zero_sell", 50000.0)
 
         st.markdown("**4️⃣ Capital Deployment Strategy:**")
         strat_options = [
-            "⚖️ Hybrid Deployment (Sell Some Existings & Buy New with Fresh Cash)",
-            "💰 Fresh Stock Buying (Deploy Fresh Cash for Pure Diversification — Zero Selling)",
-            "💼 Self-Funding (Zero Fresh Cash — Trim Overweights to Fund Buys)"
+            "💰 Fresh Capital Injection (Zero Selling — Pure Buy)",
+            "💼 Self-Funding (Trim Overweights to Fund Buys)",
+            "⚖️ Hybrid (Inject Fresh Cash + Selective Trimming)"
         ]
         chosen_strat = st.radio(
             "Select Rebalance Execution Mode",
             options=strat_options,
             index=0,
             key="sim_rebalance_strategy_mode",
-            help="Choose how fresh capital is deployed: Hybrid combines fresh cash with selective trims; Fresh Stock Buying deploys cash with 0 shares sold to maximize diversification."
+            help="Fresh Capital Injection preserves 100% of existing holdings and buys institutional consensus using new capital. Self-funding trims overweighted or non-MF stocks to fund buys."
         )
 
-    # Probe baseline fresh capital required for Zero Selling / Pure Buy
-    probe_results = MFConsensusEngine.simulate_rebalance(
-        alignment_intensity=alignment_intensity,
-        rebalance_mode="fresh_injection",
-        snapshot_month=selected_snapshot,
-        category_filter=active_sim_cat,
-        top_n_aum=selected_top_n
-    )
-    rec_min_capital = probe_results.get("min_capital_for_zero_sell", 50000)
-
-    injected_capital_input = 0.0
-    mode_key = "self_funding"
-
-    if "Hybrid Deployment" in chosen_strat or "Hybrid" in chosen_strat:
-        mode_key = "hybrid"
         injected_capital_input = 0.0
-        st.info(
-            f"💡 **Dynamic Hybrid Alignment ({alignment_pct}%)**: "
-            f"Existing overweight holdings will be selectively trimmed, and the simulator will automatically calculate "
-            f"the exact fresh cash flow needed to meet target investments based on {chosen_sim_cat} ({cohort_short_name})."
-        )
-    elif "Fresh Stock Buying" in chosen_strat or "Fresh Capital" in chosen_strat:
-        mode_key = "fresh_injection"
-        st.info(
-            f"💡 **Fresh Capital Needed for {alignment_pct}% Alignment with {chosen_sim_cat} ({cohort_short_name})**: "
-            f"**₹{rec_min_capital:,.0f}**\n\n"
-            f"*Deploying this amount establishes consensus positions with **zero shares sold**.*"
-        )
-        injected_capital_input = st.number_input(
-            "💵 Fresh Capital to Deploy (₹)",
-            min_value=5000.0,
-            max_value=25000000.0,
-            value=float(rec_min_capital),
-            step=5000.0,
-            format="%.0f",
-            key="sim_fresh_capital_input"
-        )
-    else:
         mode_key = "self_funding"
-        injected_capital_input = 0.0
-        st.info(
-            f"💡 **Self-Funding Strategy (Zero Fresh Cash)**: "
-            f"Overweighted and non-consensus stocks in {chosen_sim_cat} will be trimmed "
-            f"to fund high-conviction buys across Large, Mid, and Small Cap."
-        )
+
+        if "Fresh Capital Injection" in chosen_strat:
+            mode_key = "fresh_injection"
+            st.info(
+                f"💡 **Fresh Capital Needed for {alignment_pct}% Alignment with {cohort_short_name}**: "
+                f"**₹{rec_min_capital:,.0f}**\n\n"
+                f"*Deploying this amount establishes consensus positions with **zero shares sold**.*"
+            )
+            injected_capital_input = st.number_input(
+                "💵 Fresh Capital to Deploy (₹)",
+                min_value=5000.0,
+                max_value=25000000.0,
+                value=float(rec_min_capital),
+                step=5000.0,
+                format="%.0f",
+                key="sim_fresh_capital_input"
+            )
+        elif "Hybrid" in chosen_strat:
+            mode_key = "hybrid"
+            injected_capital_input = 0.0
+            st.info(
+                f"💡 **Dynamic Hybrid Alignment ({alignment_pct}%)**: "
+                f"Existing overweight holdings will be selectively trimmed, and the simulator will automatically calculate "
+                f"the exact fresh cash flow needed to meet target investments based on your alignment level with {cohort_short_name}."
+            )
+        else:
+            mode_key = "self_funding"
+            injected_capital_input = 0.0
+            st.info(
+                f"💡 **Self-Funding Strategy**: Overweighted and non-consensus stocks will be trimmed "
+                f"to fund high-conviction buys across Large, Mid, and Small Cap."
+            )
 
     # ── Execute Rebalancing Simulation ───────────────────────────────────────
     sim_results = MFConsensusEngine.simulate_rebalance(
@@ -1303,9 +1118,184 @@ with tab_sim:
         capital_to_deploy=injected_capital_input,
         rebalance_mode=mode_key,
         snapshot_month=selected_snapshot,
-        category_filter=active_sim_cat,
-        top_n_aum=selected_top_n
+        top_n_aum=selected_top_n,
+        selection_mode=selection_mode,
+        apply_overlap_guardrail=apply_overlap_gate,
+        category_filter=sim_cat_filter,
     )
+
+    # ── Top-N Screening Funnel Audit Expander ────────────────────────────────
+    if selection_mode == "funnel":
+        with st.expander("🔻 Inspect Top-N Mutual Fund Screening Funnel", expanded=False):
+            funnel_top_df, funnel_audit_df, funnel_rej_df = MFConsensusEngine.get_funnel_results(
+                snapshot_month=selected_snapshot,
+                category_filter=sim_cat_filter,
+                top_n=int(selected_top_n or 10),
+                apply_overlap_guardrail=apply_overlap_gate,
+            )
+
+            STAGE_NAME_MAP = {
+                "Gate 0": "Hygiene Filter",
+                "Gate 1": "Category Rules & Vintage",
+                "Gate 2": "Risk & Cost Pruning",
+                "Gate 3": "Composite Score Rank",
+                "Gate 4": "Overlap Guardrail (<30%)",
+            }
+
+            if not funnel_audit_df.empty:
+                shortfalls = funnel_audit_df[funnel_audit_df["shortfall_warning"]]
+                if not shortfalls.empty:
+                    st.warning(
+                        "⚠️ **Shortfall Warning:** "
+                        + " | ".join(shortfalls["shortfall_message"].tolist())
+                    )
+
+                # Tapered 5-Stage Visual Funnel Hero (matching Sector-to-Stock Funnel style)
+                tot_in = int(funnel_audit_df["input_count"].sum())
+                tot_g0 = int(funnel_audit_df["gate0_passed"].sum())
+                tot_g1 = int(funnel_audit_df["gate1_passed"].sum())
+                tot_g2 = int(funnel_audit_df["gate2_passed"].sum())
+                tot_g3 = int(funnel_audit_df["gate3_selected"].sum())
+                tot_g4 = int(funnel_audit_df["gate4_selected"].sum())
+
+                def _stage_pill(passed: int, prev: int) -> str:
+                    dropped = max(0, prev - passed)
+                    drop_html = (
+                        f'<span class="pill-red">-{dropped} dropped</span>'
+                        if dropped > 0
+                        else '<span class="pill-green">0 dropped</span>'
+                    )
+                    return f'<span class="pill-blue">{passed} / {tot_in} passed</span> {drop_html}'
+
+                overlap_sub = (
+                    "Greedily removes duplicate equity funds with ≥30% stock overlap and promotes the next-best candidate"
+                    if apply_overlap_gate
+                    else "Optional guardrail currently OFF — enable the checkbox above to enforce <30% pairwise overlap"
+                )
+                overlap_border = "#6366f1" if apply_overlap_gate else "#94a3b8"
+
+                mf_funnel_html = f"""
+                <div class="mf-funnel-wrap">
+                    <div class="mf-funnel-stage" style="width:100%; border-left:4px solid #1e3a8a;">
+                        <div class="mf-funnel-hdr">
+                            <span class="mf-funnel-title">1. Plan &amp; Size Hygiene</span>
+                            <div>{_stage_pill(tot_g0, tot_in)}</div>
+                        </div>
+                        <div class="mf-funnel-sub">Direct plans only · AUM &ge; ₹100 Cr · Manager tenure &ge; 3 yrs (or &ge;7 yrs team-managed watch)</div>
+                    </div>
+                    <div class="mf-funnel-arrow">▼</div>
+                    <div class="mf-funnel-stage" style="width:92%; border-left:4px solid #0d9488;">
+                        <div class="mf-funnel-hdr">
+                            <span class="mf-funnel-title">2. Category Rules &amp; Vintage</span>
+                            <div>{_stage_pill(tot_g1, tot_g0)}</div>
+                        </div>
+                        <div class="mf-funnel-sub">SEBI category age minimums · Small-Cap AUM (&le;₹25k Cr) &amp; liquidity cap · Large-Cap closet-indexer &amp; Debt AAA/Sov (&ge;95%) checks</div>
+                    </div>
+                    <div class="mf-funnel-arrow">▼</div>
+                    <div class="mf-funnel-stage" style="width:84%; border-left:4px solid #d97706;">
+                        <div class="mf-funnel-hdr">
+                            <span class="mf-funnel-title">3. Risk &amp; Cost Pruning</span>
+                            <div>{_stage_pill(tot_g2, tot_g1)}</div>
+                        </div>
+                        <div class="mf-funnel-sub">Prunes high downside-capture Equity/Hybrid funds &amp; top-half expensive Debt/Passive funds (respects Top-N survivor floor)</div>
+                    </div>
+                    <div class="mf-funnel-arrow">▼</div>
+                    <div class="mf-funnel-stage" style="width:76%; border-left:4px solid #7c3aed;">
+                        <div class="mf-funnel-hdr">
+                            <span class="mf-funnel-title">4. Composite Score &amp; Top-N Cut</span>
+                            <div>{_stage_pill(tot_g3, tot_g2)}</div>
+                        </div>
+                        <div class="mf-funnel-sub">Within-category 0–100 percentile rank (5Y/3Y outperformance, Information/Sortino Ratio, Downside Capture, TER/YTM) &rarr; Top {int(selected_top_n or 10)}</div>
+                    </div>
+                    <div class="mf-funnel-arrow">▼</div>
+                    <div class="mf-funnel-stage" style="width:68%; border-left:4px solid {overlap_border};">
+                        <div class="mf-funnel-hdr">
+                            <span class="mf-funnel-title">5. Portfolio Overlap Guardrail (&lt;30%)</span>
+                            <div>{_stage_pill(tot_g4, tot_g3)}</div>
+                        </div>
+                        <div class="mf-funnel-sub">{overlap_sub}</div>
+                    </div>
+                </div>
+                """
+                st.markdown(mf_funnel_html, unsafe_allow_html=True)
+
+                st.markdown("**Per-Category Screening Breakdown:**")
+                audit_disp = funnel_audit_df.copy()
+                audit_disp["shortfall_warning"] = audit_disp["shortfall_warning"].map(
+                    lambda v: "⚠️ Shortfall" if bool(v) else "✅ Met"
+                )
+                st.dataframe(
+                    audit_disp,
+                    width="stretch",
+                    hide_index=True,
+                    column_config={
+                        "category": st.column_config.TextColumn("SEBI Category"),
+                        "target_n": st.column_config.NumberColumn("Target N", format="%d"),
+                        "input_count": st.column_config.NumberColumn("Universe", format="%d"),
+                        "gate0_passed": st.column_config.NumberColumn("1. Hygiene", format="%d"),
+                        "gate1_passed": st.column_config.NumberColumn("2. Category Rules", format="%d"),
+                        "gate2_passed": st.column_config.NumberColumn("3. Risk & Cost", format="%d"),
+                        "gate3_selected": st.column_config.NumberColumn("4. Score Top-N", format="%d"),
+                        "gate4_selected": st.column_config.NumberColumn("5. Final Selected", format="%d"),
+                        "shortfall_warning": st.column_config.TextColumn("Target Status"),
+                        "shortfall_message": st.column_config.TextColumn("Notes"),
+                    },
+                )
+
+            if not funnel_top_df.empty:
+                st.markdown("**Selected Top-N Schemes (Ranked by Composite Score):**")
+                show_cols = [
+                    c for c in [
+                        "category", "category_rank", "scheme_name", "amc_name",
+                        "aum_cr", "ter_pct", "composite_score", "manager_transition_watch",
+                    ] if c in funnel_top_df.columns
+                ]
+                top_disp = funnel_top_df[show_cols].copy()
+                if "manager_transition_watch" in top_disp.columns:
+                    top_disp["manager_transition_watch"] = top_disp["manager_transition_watch"].map(
+                        lambda v: "⚠️ Watch (<3y tenure)" if bool(v) else "✅ Stable (≥3y)"
+                    )
+                st.dataframe(
+                    top_disp,
+                    width="stretch",
+                    hide_index=True,
+                    column_config={
+                        "category": st.column_config.TextColumn("SEBI Category"),
+                        "category_rank": st.column_config.NumberColumn("Rank", format="#%d"),
+                        "scheme_name": st.column_config.TextColumn("Scheme Name"),
+                        "amc_name": st.column_config.TextColumn("AMC"),
+                        "aum_cr": st.column_config.NumberColumn("AUM (₹ Cr)", format="₹%,.0f"),
+                        "ter_pct": st.column_config.NumberColumn("TER %", format="%.2f%%"),
+                        "composite_score": st.column_config.NumberColumn("Composite Score", format="%.1f"),
+                        "manager_transition_watch": st.column_config.TextColumn(
+                            "Manager Stability",
+                            help="Flags schemes with <3 yrs manager tenure that passed Hygiene via the ≥7 yr team/model-process exception.",
+                        ),
+                    },
+                )
+
+            if not funnel_rej_df.empty:
+                st.markdown(f"**Dropped Schemes ({len(funnel_rej_df)} filtered out):**")
+                rej_cols = [
+                    c for c in ["category", "scheme_name", "rejected_gate", "rejection_reason"]
+                    if c in funnel_rej_df.columns
+                ]
+                rej_disp = funnel_rej_df[rej_cols].copy()
+                if "rejected_gate" in rej_disp.columns:
+                    rej_disp["rejected_gate"] = rej_disp["rejected_gate"].map(
+                        lambda g: STAGE_NAME_MAP.get(str(g), str(g))
+                    )
+                st.dataframe(
+                    rej_disp,
+                    width="stretch",
+                    hide_index=True,
+                    column_config={
+                        "category": st.column_config.TextColumn("SEBI Category"),
+                        "scheme_name": st.column_config.TextColumn("Scheme Name"),
+                        "rejected_gate": st.column_config.TextColumn("Dropped At Stage"),
+                        "rejection_reason": st.column_config.TextColumn("Reason"),
+                    },
+                )
 
     if not sim_results or "simulated_df" not in sim_results:
         st.warning("Insufficient portfolio data to execute simulation. Please upload user holdings.")
@@ -1313,80 +1303,24 @@ with tab_sim:
         st.write("")
         st.markdown("---")
 
-        curr_port_val = int(round(sim_results.get("total_portfolio_value", 0)))
-        trim_freed = int(round(sim_results.get("total_trim_freed", 0)))
-        buy_required = int(round(sim_results.get("total_buy_required", 0)))
-        net_cash_needed = int(round(sim_results.get("fresh_cash_needed", sim_results.get("net_cash_needed", 0))))
-        new_port_base = int(round(sim_results.get("effective_portfolio_base", 0)))
+        # ── Financial Balance Strip (Core 3 Buckets + New Base) ───────────────
+        curr_port_val = sim_results.get("total_portfolio_value", 0.0)
+        trim_freed = sim_results.get("total_trim_freed", 0.0)
+        buy_required = sim_results.get("total_buy_required", 0.0)
+        net_cash_needed = sim_results.get("fresh_cash_needed", sim_results.get("net_cash_needed", 0.0))
+        new_port_base = sim_results.get("effective_portfolio_base", 0.0)
         orders_df = sim_results.get("trade_orders_df", pd.DataFrame())
-
-        def _eval_action_rationale(r):
-            act = str(r.get("Action", "")).upper()
-            u_w = float(r.get("User Weight %", 0.0) or 0.0)
-            t_w = float(r.get("Target Weight %", 0.0) or 0.0)
-            cf = float(r.get("Confidence %", 0.0) or 0.0)
-            mf_w = float(r.get("MF Consensus Weight %", 0.0) or 0.0)
-
-            if "BUY NEW" in act:
-                if cf >= 50.0:
-                    return f"Establish position: Strong institutional consensus ({cf:.0f}% confidence, {t_w:.1f}% target)"
-                return f"Initiate position to improve portfolio diversification ({t_w:.1f}% target)"
-            elif "BUY" in act:
-                return f"Scale underweight holding: Currently {u_w:.1f}% vs {t_w:.1f}% institutional target"
-            elif "TRIM" in act:
-                if mf_w <= 0.05:
-                    return f"Trim non-benchmark holding ({cf:.0f}% MF confidence) to release capital for target buys"
-                elif u_w > 15.0:
-                    return f"Trim heavy concentration ({u_w:.1f}% vs {t_w:.1f}% target) — capture LTCG exemption"
-                return f"Rebalance overweight position ({u_w:.1f}% vs {t_w:.1f}% target) to align with peer cohort"
-            elif "SELL" in act:
-                return "Full exit: 0% institutional consensus backing (unbacked speculative holding)"
-            elif "HOLD" in act:
-                return f"Position aligned: Current weight ({u_w:.1f}%) within tolerance of target ({t_w:.1f}%)"
-            return f"Maintain holding aligned with target weight ({t_w:.1f}%)"
-
-        if not orders_df.empty:
-            if "Rationale" not in orders_df.columns:
-                orders_df["Rationale"] = orders_df.apply(_eval_action_rationale, axis=1)
-            else:
-                empty_mask = orders_df["Rationale"].isna() | orders_df["Rationale"].astype(str).str.strip().eq("")
-                if empty_mask.any():
-                    orders_df.loc[empty_mask, "Rationale"] = orders_df[empty_mask].apply(_eval_action_rationale, axis=1)
 
         num_trims = len(orders_df[orders_df["Action"].isin(["TRIM", "SELL ALL", "SELL"])]) if not orders_df.empty else 0
         num_buys = len(orders_df[orders_df["Action"].str.startswith("BUY")]) if not orders_df.empty else 0
 
-        strat_label = chosen_strat.split('(')[0].replace("💰", "").replace("💼", "").replace("⚖️", "").strip()
-
-        # ── Summary Section (Generated from the 4 Inputs) ───────────────────
-        st.markdown(
-            f"""
-            <div style="background: linear-gradient(135deg, #f8fafc 0%, #eef2ff 100%); border-left: 5px solid #4f46e5; padding: 14px 18px; border-radius: 8px; margin-bottom: 20px; border: 1px solid #e0e7ff;">
-                <div style="font-weight: 800; font-size: 1.05rem; color: #1e1b4b; margin-bottom: 6px;">
-                    🎯 Rebalancing Simulation Plan & Synthesis
-                </div>
-                <div style="color: #334155; font-size: 0.92rem; line-height: 1.6;">
-                    <strong>Inputs Configured:</strong> Fund Category: <span class="pill-gray" style="background:#e0e7ff; color:#3730a3; font-weight:700;">{chosen_sim_cat}</span> &nbsp;|&nbsp; 
-                    AUM Cohort: <span class="pill-gray" style="background:#e0e7ff; color:#3730a3; font-weight:700;">{cohort_short_name}</span> &nbsp;|&nbsp; 
-                    Target Alignment: <span class="pill-gray" style="background:#e0e7ff; color:#3730a3; font-weight:700;">{alignment_pct}%</span> &nbsp;|&nbsp; 
-                    Deployment: <span class="pill-gray" style="background:#e0e7ff; color:#3730a3; font-weight:700;">{strat_label}</span>
-                </div>
-                <div style="color: #475569; font-size: 0.88rem; margin-top: 6px;">
-                    Executing <strong>{num_buys} buy orders</strong> and <strong>{num_trims} trim orders</strong>. 
-                    Portfolio base transitions from <strong>₹{curr_port_val:,}</strong> to <strong>₹{new_port_base:,}</strong> with <strong>₹{net_cash_needed:,}</strong> net capital required.
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True
-        )
-
-        # ── Financial Balance Strip (Neat Integer Values) ────────────────────
+        st.markdown(f"#### 💳 Portfolio Rebalance Financial Summary ({cohort_short_name})")
         fb1, fb2, fb3, fb4 = st.columns(4)
 
         with fb1:
             st.metric(
                 label="Current Deployed Cash",
-                value=f"₹{curr_port_val:,}",
+                value=f"₹{curr_port_val:,.0f}",
                 help="Current Portfolio Value before rebalancing"
             )
             st.caption("*(Current portfolio value)*")
@@ -1394,7 +1328,7 @@ with tab_sim:
         with fb2:
             st.metric(
                 label="Money Recovered",
-                value=f"₹{trim_freed:,}",
+                value=f"₹{trim_freed:,.0f}",
                 delta=f"{num_trims} trimmed" if num_trims > 0 else "0 sold",
                 delta_color="normal",
                 help="Capital unlocked after trimming existing portfolio holdings"
@@ -1402,11 +1336,11 @@ with tab_sim:
             st.caption("*(After trimming existing portfolio)*")
 
         with fb3:
-            calc_diff = f"Target ₹{buy_required:,} − Trims ₹{trim_freed:,}" if net_cash_needed > 0 else "Fully covered by trims"
+            calc_diff = f"Target ₹{buy_required:,.0f} − Trims ₹{trim_freed:,.0f}" if net_cash_needed > 0 else "Fully covered by trims"
             st.metric(
                 label="Fresh Cash Flow Needed",
-                value=f"₹{net_cash_needed:,}",
-                delta=f"+₹{net_cash_needed:,}" if net_cash_needed > 0 else "Self-Funded",
+                value=f"₹{net_cash_needed:,.0f}",
+                delta=f"+₹{net_cash_needed:,.0f}" if net_cash_needed > 0 else "Self-Funded",
                 delta_color="off",
                 help="Target investment minus money recovered after trimming existing portfolio"
             )
@@ -1415,8 +1349,8 @@ with tab_sim:
         with fb4:
             st.metric(
                 label="New Portfolio Base",
-                value=f"₹{new_port_base:,}",
-                delta=f"+₹{net_cash_needed:,} added" if net_cash_needed > 0 else "100% Preserved",
+                value=f"₹{new_port_base:,.0f}",
+                delta=f"+₹{net_cash_needed:,.0f} added" if net_cash_needed > 0 else "100% Preserved",
                 delta_color="normal",
                 help="New portfolio base = Current deployed cash + Fresh cash flow needed"
             )
@@ -1432,7 +1366,7 @@ with tab_sim:
         rk1.metric("Concentration (HHI)", f"{sim_results.get('hhi_after', 0):.0f}", delta=f"-{hhi_red:.1f}%", delta_color="inverse")
         rk2.metric("Top 5 Holdings %", f"{sim_results.get('top5_after', 0):.1f}%", delta=f"{sim_results.get('top5_after', 0) - sim_results.get('top5_before', 0):.1f}%", delta_color="inverse")
         rk3.metric("Active Variance (Tracking Error)", f"{sim_results.get('active_var_after', 0):.0f}", delta=f"-{var_red:.1f}%", delta_color="inverse")
-        rk4.metric("Total Trade Turnover", f"₹{buy_required + trim_freed:,}")
+        rk4.metric("Total Trade Turnover", f"₹{buy_required + trim_freed:,.0f}")
 
         st.divider()
 
@@ -1465,218 +1399,57 @@ with tab_sim:
                 ),
                 tooltip=["Ticker:N", "Stock Name:N", "Allocation Type:N", alt.Tooltip("Weight %:Q", format=".2f")]
             )
-            .properties(height=360, title=f"Current Portfolio vs {alignment_pct}% {chosen_sim_cat} ({cohort_short_name}) Target Allocation")
+            .properties(height=360, title=f"Current Portfolio vs {alignment_pct}% {cohort_short_name} Target Allocation")
         )
         st.altair_chart(sim_chart, width="stretch")
 
-        # ── Actionable Trade Orders Table (Neat Integer Values) ──────────────
+        # ── Actionable Trade Orders Table (Exact Specification) ──────────────
         st.markdown("**📋 Actionable Rebalancing Orders & Execution Plan:**")
-        st.caption("Detailed trade execution orders specifying stocks to trim and buy across market caps. Note: `Current Qty + Qty Change = Target Qty` (all share counts and amounts in neat integer values).")
-
-        # ── Quick Decision Matrix Reference Card ────────────────────────────
-        st.markdown(
-            """
-            <div style="background: #0f172a; border-radius: 8px; padding: 14px 18px; margin-bottom: 16px; border: 1px solid #1e293b; color: #f8fafc;">
-                <div style="font-size: 1.05rem; font-weight: 700; margin-bottom: 10px; color: #f8fafc; display: flex; align-items: center; gap: 8px;">
-                    <span>⚡</span> Quick Decision Matrix
-                </div>
-                <table style="width: 100%; border-collapse: collapse; font-size: 0.88rem;">
-                    <thead>
-                        <tr style="border-bottom: 1px solid #334155; color: #94a3b8; text-align: left;">
-                            <th style="padding: 8px 10px; width: 38%;">Portfolio Condition</th>
-                            <th style="padding: 8px 10px; width: 42%;">Primary Action</th>
-                            <th style="padding: 8px 10px; width: 20%;">Tax &amp; Cost Impact</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <tr style="border-bottom: 1px solid #1e293b;">
-                            <td style="padding: 8px 10px; font-weight: 600;">Drift within ±25% of target</td>
-                            <td style="padding: 8px 10px; color: #38bdf8;">Hold / Do Nothing</td>
-                            <td style="padding: 8px 10px; color: #a3e635;">Zero cost</td>
-                        </tr>
-                        <tr style="border-bottom: 1px solid #1e293b;">
-                            <td style="padding: 8px 10px; font-weight: 600;">Stock overweight + Strong thesis + Fresh cash available</td>
-                            <td style="padding: 8px 10px; color: #38bdf8;">Pause buying winner; route new cash to laggards</td>
-                            <td style="padding: 8px 10px; color: #a3e635;">Zero tax</td>
-                        </tr>
-                        <tr style="border-bottom: 1px solid #1e293b;">
-                            <td style="padding: 8px 10px; font-weight: 600;">Stock overweight (&gt;15%) + No fresh cash</td>
-                            <td style="padding: 8px 10px; color: #38bdf8;">Trim lots &gt;12 months old (utilize ₹1.25L LTCG limit)</td>
-                            <td style="padding: 8px 10px; color: #fbbf24;">Low / Tax-optimized</td>
-                        </tr>
-                        <tr>
-                            <td style="padding: 8px 10px; font-weight: 600;">Thesis broken (any weight)</td>
-                            <td style="padding: 8px 10px; color: #38bdf8;">Full exit immediately &amp; redeploy</td>
-                            <td style="padding: 8px 10px; color: #f87171;">Necessary risk control</td>
-                        </tr>
-                    </tbody>
-                </table>
-            </div>
-            """,
-            unsafe_allow_html=True
-        )
+        st.caption("Detailed trade execution orders specifying stocks to trim and buy across market caps. Note: `Current Qty + Qty Change = Target Qty`.")
 
         if not orders_df.empty:
-            with st.expander("📖 Decision Matrix Execution Guide — When & How to Use Each Filter", expanded=False):
-                st.markdown("""
-                The **Quick Decision Matrix** translates high-level portfolio rebalancing into practical, disciplined trade execution rules used by institutional portfolio managers. Rather than executing all trades at once, you can filter your orders based on your immediate tax, cash, and risk priorities:
-
-                * **🌐 Show All Orders (Complete Plan):** Review every proposed buy, trim, sell, and hold order before executing.
-                * **🛡️ Drift within ±25% (Hold / Do Nothing):** Positions within the acceptable tolerance band. **Zero cost, zero tax**—prevents unnecessary trading churn.
-                * **🚀 Route Cash to Laggards (Zero Tax):** Deploys fresh capital into underweighted/consensus stocks without selling winning holdings, avoiding capital gains tax.
-                * **✂️ Tax-Optimized Trims (>15% Overweight):** Focuses on trimming concentrated positions, utilizing the annual ₹1.25 Lakh tax-free LTCG exemption under Indian tax laws.
-                * **⚠️ Thesis Broken (Full Exit):** Identifies unbacked speculative bets or zero-consensus stocks for immediate liquidation and capital redeployment.
-                """)
-
-            st.markdown("##### 🎯 Filter Execution Plan by Decision Matrix Rule:")
-            filter_plan_choice = st.radio(
-                "Select Decision Matrix Filter to Apply:",
-                options=[
-                    "🌐 Show All Orders (Complete Execution Plan)",
-                    "🛡️ Drift within ±25% of target → Hold / Do Nothing (Zero cost)",
-                    "🚀 Stock overweight + Strong thesis + Fresh cash → Route cash to laggards (Zero tax)",
-                    "✂️ Stock overweight (>15%) + No fresh cash → Tax-Optimized Trims (₹1.25L LTCG limit)",
-                    "⚠️ Thesis broken (any weight) → Full exit immediately & redeploy (Risk control)"
-                ],
-                index=0,
-                key="execution_plan_matrix_filter_choice"
-            )
-
-            # Filter execution orders based on selection
-            if "Drift within ±25%" in filter_plan_choice:
-                mask = (orders_df["Action"] == "HOLD") | (
-                    (orders_df["Target Weight %"] > 0) & 
-                    (abs(orders_df["Target Weight %"] - orders_df["User Weight %"]) / orders_df["Target Weight %"] <= 0.25)
-                )
-                filtered_orders = orders_df[mask].copy()
-                plan_file_suffix = "hold_within_25pct_drift"
-                plan_status_note = "🛡️ **Plan Filter: Drift within ±25% of target** — Positions to hold; zero execution cost."
-            elif "Route cash to laggards" in filter_plan_choice:
-                mask = orders_df["Action"].isin(["BUY NEW", "BUY MORE"])
-                filtered_orders = orders_df[mask].copy()
-                plan_file_suffix = "buy_laggards_zero_tax"
-                plan_status_note = "🚀 **Plan Filter: Route cash to laggards** — Pauses buying winners; routes new cash to underweights with zero tax impact."
-            elif "Tax-Optimized Trims" in filter_plan_choice:
-                mask = (orders_df["Action"].isin(["TRIM", "SELL"])) | (
-                    (orders_df["User Weight %"] > 15.0) & (orders_df["User Weight %"] > orders_df["Target Weight %"])
-                )
-                filtered_orders = orders_df[mask].copy()
-                plan_file_suffix = "tax_optimized_trims"
-                plan_status_note = "✂️ **Plan Filter: Stock overweight (>15%) + No fresh cash** — Trims lots to utilize the ₹1.25L annual LTCG exemption."
-            elif "Thesis broken" in filter_plan_choice:
-                mask = (orders_df["Action"].isin(["SELL ALL", "SELL"])) | (
-                    (orders_df["User Weight %"] > 0) & (orders_df["Confidence %"] <= 10.0)
-                )
-                filtered_orders = orders_df[mask].copy()
-                plan_file_suffix = "thesis_broken_full_exit"
-                plan_status_note = "⚠️ **Plan Filter: Thesis broken (any weight)** — Complete liquidation and capital recovery for unbacked bets."
-            else:
-                filtered_orders = orders_df.copy()
-                plan_file_suffix = "all_orders"
-                plan_status_note = "🌐 **Complete Execution Plan** — Displaying all actionable buy, trim, sell, and hold rebalancing orders."
-
-            st.caption(plan_status_note)
-
             exec_cols = [
                 "Security",
                 "Stock Name",
                 "Market Cap Tier",
                 "Action",
-                "Rationale",
                 "Current Qty",
                 "Qty Change",
                 "Target Qty",
                 "LTP (₹)",
                 "Trade Amount (₹)",
-                "User Weight %",
                 "Target Weight %"
             ]
-            for col in exec_cols:
-                if col not in filtered_orders.columns:
-                    filtered_orders[col] = ""
+            display_exec = orders_df[exec_cols].copy()
 
-            # Ensure Rationale is strictly populated in filtered_orders
-            if "Rationale" not in filtered_orders.columns or filtered_orders["Rationale"].fillna("").astype(str).str.strip().eq("").any():
-                filtered_orders["Rationale"] = filtered_orders.apply(_eval_action_rationale, axis=1)
-
-            display_exec = filtered_orders[exec_cols].copy()
-
-            # Ensure all quantity and currency columns are integer
-            display_exec["Current Qty"] = display_exec["Current Qty"].round().astype(int)
-            display_exec["Qty Change"] = display_exec["Qty Change"].round().astype(int)
-            display_exec["Target Qty"] = display_exec["Target Qty"].round().astype(int)
-            display_exec["LTP (₹)"] = display_exec["LTP (₹)"].round().astype(int)
-            display_exec["Trade Amount (₹)"] = display_exec["Trade Amount (₹)"].round().astype(int)
-            display_exec["User Weight %"] = display_exec["User Weight %"].round(2)
-            display_exec["Target Weight %"] = display_exec["Target Weight %"].round(2)
-
-            # CSV Download Button & Summary Bar
+            # CSV Download Button
             csv_data = display_exec.to_csv(index=False)
-            down_col1, down_col2 = st.columns([2.2, 2.8])
+            down_col1, down_col2 = st.columns([2.0, 3.0])
             with down_col1:
                 st.download_button(
                     label=f"📥 Download Execution Report ({cohort_short_name}) (CSV)",
                     data=csv_data,
-                    file_name=f"investiq_orders_{plan_file_suffix}_{cohort_short_name.lower().replace(' ', '_')}_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
+                    file_name=f"investiq_rebalance_orders_{cohort_short_name.lower().replace(' ', '_')}_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
                     mime="text/csv",
                     width="stretch",
                     type="primary"
                 )
-            with down_col2:
-                filtered_buy_sum = abs(int(display_exec[display_exec["Action"].str.startswith("BUY")]["Trade Amount (₹)"].sum())) if not display_exec.empty else 0
-                filtered_trim_sum = int(display_exec[display_exec["Action"].isin(["TRIM", "SELL ALL", "SELL"])]["Trade Amount (₹)"].sum()) if not display_exec.empty else 0
-                st.markdown(
-                    f"<div style='padding-top:8px; color:#475569; font-size:0.9rem;'>"
-                    f"Orders: <strong>{len(display_exec)}</strong> &nbsp;|&nbsp; "
-                    f"Buy Value: <strong style='color:#16a34a;'>₹{filtered_buy_sum:,}</strong> &nbsp;|&nbsp; "
-                    f"Trim/Sell Value: <strong style='color:#dc2626;'>₹{filtered_trim_sum:,}</strong>"
-                    f"</div>",
-                    unsafe_allow_html=True
-                )
-
-            if display_exec.empty:
-                st.info("ℹ️ No orders in the current portfolio match this specific matrix filter condition.")
-            else:
-                st.dataframe(
-                    display_exec,
-                    width="stretch",
-                    hide_index=True,
-                    column_config={
-                        "Security": st.column_config.TextColumn("Security", width="small"),
-                        "Stock Name": st.column_config.TextColumn("Stock Name", width="medium"),
-                        "Market Cap Tier": st.column_config.TextColumn("Market Cap Tier", width="small"),
-                        "Action": st.column_config.TextColumn("Action", width="small"),
-                        "Rationale": st.column_config.TextColumn("Action Rationale", width="large", help="Fundamental and institutional consensus rationale for this action"),
-                        "Current Qty": st.column_config.NumberColumn("Current Qty", format="%d"),
-                        "Qty Change": st.column_config.NumberColumn("Qty Change", format="%+d"),
-                        "Target Qty": st.column_config.NumberColumn("Target Qty", format="%d"),
-                        "LTP (₹)": st.column_config.NumberColumn("LTP (₹)", format="₹%,d"),
-                        "Trade Amount (₹)": st.column_config.NumberColumn("Trade Amount (₹)", format="₹%+,d"),
-                        "User Weight %": st.column_config.NumberColumn("Current Wt %", format="%.2f%%"),
-                        "Target Weight %": st.column_config.NumberColumn("Target Wt %", format="%.2f%%"),
-                    }
-                )
-
-        # ── Expandable Detailed Allocation & Capital Shift Analysis ──────────
-        with st.expander("🔍 View Detailed Portfolio Allocation & Capital Shift Breakdown", expanded=False):
-            display_sim = sim_df[[
-                "Action", "Ticker", "Stock Name", "Market Cap Tier", "Sector", "User Weight %",
-                "Simulated_Weight %", "Weight Change (pp)", "Capital Shift ₹"
-            ]].copy()
-
-            display_sim["Capital Shift ₹"] = display_sim["Capital Shift ₹"].round().astype(int)
 
             st.dataframe(
-                display_sim,
+                display_exec,
                 width="stretch",
                 hide_index=True,
                 column_config={
-                    "Action": st.column_config.TextColumn("Trade", width="small"),
-                    "Market Cap Tier": st.column_config.TextColumn("Market Cap", width="small"),
-                    "User Weight %": st.column_config.NumberColumn("Current Wt %", format="%.2f%%"),
-                    "Simulated_Weight %": st.column_config.NumberColumn("Target Wt %", format="%.2f%%"),
-                    "Weight Change (pp)": st.column_config.NumberColumn("Δ Weight", format="%+.2f"),
-                    "Capital Shift ₹": st.column_config.NumberColumn("Capital Shift (₹)", format="₹%+,d"),
+                    "Security": st.column_config.TextColumn("Security", width="small"),
+                    "Stock Name": st.column_config.TextColumn("Stock Name", width="medium"),
+                    "Market Cap Tier": st.column_config.TextColumn("Market Cap Tier", width="small"),
+                    "Action": st.column_config.TextColumn("Action", width="small"),
+                    "Current Qty": st.column_config.NumberColumn("Current Qty", format="%.2f"),
+                    "Qty Change": st.column_config.NumberColumn("Qty Change", format="%+.2f"),
+                    "Target Qty": st.column_config.NumberColumn("Target Qty", format="%.2f"),
+                    "LTP (₹)": st.column_config.NumberColumn("LTP (₹)", format="₹%.2f"),
+                    "Trade Amount (₹)": st.column_config.NumberColumn("Trade Amount (₹)", format="₹%+.2f"),
+                    "Target Weight %": st.column_config.NumberColumn("Target Weight %", format="%.2f%%"),
                 }
             )
 

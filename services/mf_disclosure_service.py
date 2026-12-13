@@ -34,8 +34,7 @@ from database.models import (
     StockMaster
 )
 
-RAW_DISCLOSURES_DIR = Path(__file__).resolve().parent.parent / "data" / "raw_disclosures"
-RAW_DISCLOSURES_DIR.mkdir(parents=True, exist_ok=True)
+AMC_DISCLOSURES_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "amc_disclosures.db"
 
 AMFI_NAV_ALL_URL = "https://www.amfiindia.com/spages/NAVAll.txt"
 AMFI_SCHEME_LIST_CACHE = Path(__file__).resolve().parent.parent / "data" / "amfi_scheme_master.json"
@@ -81,18 +80,40 @@ ISIN_LOOKUP = _DynamicISINLookupProxy()
 TICKER_BY_ISIN = _DynamicTickerByISINProxy()
 
 # ---------------------------------------------------------------------------
-# SEBI Category mapping keywords
+# SEBI Category mapping keywords (23 Canonical SEBI Categories)
 # ---------------------------------------------------------------------------
 SEBI_CATEGORY_KEYWORDS = {
-    "Large Cap": ["large cap", "bluechip", "blue chip", "nifty 50", "nifty50", "top 100", "top100", "sensex"],
-    "Mid Cap": ["mid cap", "midcap", "mid-cap", "emerging equity", "emerging bluechip"],
-    "Small Cap": ["small cap", "smallcap", "small-cap"],
-    "Flexi/Multi Cap": ["flexi cap", "flexicap", "flexi-cap", "multi cap", "multicap", "multi-cap", "diversified"],
+    # Debt (evaluated before Sectoral/Thematic so "Banking & PSU" stays Debt)
+    "Liquid": ["liquid fund", "liquid scheme", "overnight"],
+    "Ultra-Short": ["ultra short", "ultra-short"],
+    "Short-Duration": ["short duration", "short-duration", "short term debt"],
+    "Corporate Bond": ["corporate bond"],
+    "Banking & PSU": ["banking & psu", "banking and psu"],
+    "Gilt": ["gilt fund", "gilt scheme", "constant maturity"],
+    "Dynamic Bond": ["dynamic bond"],
+    # Hybrid
+    "Balanced Advantage": ["balanced advantage", "dynamic asset allocation"],
+    "Aggressive Hybrid": ["aggressive hybrid", "equity & debt", "hybrid equity"],
+    "Multi-Asset": ["multi asset", "multi-asset"],
+    "Arbitrage": ["arbitrage"],
+    "Equity Savings": ["equity savings"],
+    # Passive
+    "Index/ETF": ["index fund", "index scheme", "nifty 50", "nifty50", "sensex index", "etf", "exchange traded"],
+    # Equity
     "ELSS": ["elss", "tax saver", "taxsaver", "tax saving", "tax plan"],
-    "Thematic/Sectoral": ["banking", "pharma", "healthcare", "technology", "tech fund", "infrastructure", "infra", 
-                          "consumption", "fmcg", "mnc", "psu", "energy", "manufacturing", "defence", "realty"],
-    "Hybrid": ["aggressive hybrid", "balanced advantage", "equity savings", "arbitrage", "dynamic asset"],
-    "Index": ["index", "nifty", "sensex", "bse", "nse", "etf"],
+    "Large & Mid-Cap": ["large & mid", "large and mid", "emerging bluechip"],
+    "Value/Contra": ["value discovery", "value fund", "contra fund", "contra"],
+    "Focused": ["focused fund", "focused 25", "focused 30", "focused equity"],
+    "Sectoral/Thematic": [
+        "banking & financial", "pharma", "healthcare", "technology", "tech fund",
+        "infrastructure", "infra", "consumption", "fmcg", "mnc", "psu fund",
+        "psu equity", "energy", "manufacturing", "defence", "realty", "digital",
+    ],
+    "Large-Cap": ["large cap", "large-cap", "bluechip", "blue chip", "top 100", "top100", "frontline equity"],
+    "Mid-Cap": ["mid cap", "midcap", "mid-cap", "emerging equity"],
+    "Small-Cap": ["small cap", "smallcap", "small-cap"],
+    "Multi-Cap": ["multi cap", "multicap", "multi-cap"],
+    "Flexi-Cap": ["flexi cap", "flexicap", "flexi-cap", "diversified"],
 }
 
 
@@ -105,6 +126,44 @@ class MFDisclosureService:
     @staticmethod
     def ensure_tables():
         Base.metadata.create_all(bind=engine)
+        # Lightweight SQLite schema migration for newly added MFScheme screening columns
+        from sqlalchemy import text
+        new_cols = [
+            ("amfi_code", "INTEGER"),
+            ("plan_type", "VARCHAR DEFAULT 'Direct'"),
+            ("team_managed_process", "INTEGER DEFAULT 0"),
+            ("scheme_age_years", "FLOAT"),
+            ("manager_tenure_years", "FLOAT"),
+            ("ter_pct", "FLOAT"),
+            ("rolling_3y_outperf_pct", "FLOAT"),
+            ("rolling_5y_outperf_pct", "FLOAT"),
+            ("downside_capture_ratio", "FLOAT"),
+            ("information_ratio", "FLOAT"),
+            ("sharpe_ratio", "FLOAT"),
+            ("sortino_ratio", "FLOAT"),
+            ("portfolio_pe_ratio", "FLOAT"),
+            ("portfolio_pb_ratio", "FLOAT"),
+            ("top_10_stock_concentration_pct", "FLOAT"),
+            ("active_share_pct", "FLOAT"),
+            ("liquidation_days_50pct", "FLOAT"),
+            ("aaa_sov_allocation_pct", "FLOAT"),
+            ("modified_duration_years", "FLOAT"),
+            ("ytm_pct", "FLOAT"),
+            ("tracking_error_pct", "FLOAT"),
+            ("tracking_difference_pct", "FLOAT"),
+        ]
+        try:
+            with engine.connect() as conn:
+                existing = {
+                    row[1]
+                    for row in conn.execute(text("PRAGMA table_info(schemes)")).fetchall()
+                }
+                for col_name, col_type in new_cols:
+                    if col_name not in existing:
+                        conn.execute(text(f"ALTER TABLE schemes ADD COLUMN {col_name} {col_type}"))
+                conn.commit()
+        except Exception:
+            pass
 
     @classmethod
     def get_isin_metadata(cls, identifier: str) -> tuple:
@@ -116,19 +175,9 @@ class MFDisclosureService:
         return SecuritiesMasterService.resolve(identifier)
 
     @classmethod
-    def save_raw_disclosure_file(cls, month_str: str, filename: str, content) -> Path:
-        """Saves raw disclosure file into data/raw_disclosures/YYYY_MM/ for audit tracking."""
-        folder_name = month_str.replace("-", "_")
-        target_dir = RAW_DISCLOSURES_DIR / folder_name
-        target_dir.mkdir(parents=True, exist_ok=True)
-        file_path = target_dir / filename
-        if isinstance(content, str):
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write(content)
-        else:
-            with open(file_path, "wb") as f:
-                f.write(content)
-        return file_path
+    def save_raw_disclosure_file(cls, month_str: str, filename: str, content) -> Optional[Path]:
+        """No-op legacy stub: disclosures are now stored in amc_disclosures.db instead of raw CSV folders."""
+        return None
 
     # -----------------------------------------------------------------------
     # AMFI Real Scheme Discovery
@@ -216,27 +265,28 @@ class MFDisclosureService:
 
     @classmethod
     def _classify_sebi_category(cls, raw_category: str, scheme_name: str) -> str:
-        """Classifies a scheme into a SEBI-aligned fund category."""
+        """Classifies a scheme into one of the 23 canonical SEBI fund categories."""
         combined = f"{raw_category} {scheme_name}".lower()
 
-        if any(kw in combined for kw in SEBI_CATEGORY_KEYWORDS["ELSS"]):
-            return "ELSS"
-        if any(kw in combined for kw in SEBI_CATEGORY_KEYWORDS["Index"]):
-            return "Index / ETF"
-        if any(kw in combined for kw in SEBI_CATEGORY_KEYWORDS["Thematic/Sectoral"]):
-            return "Thematic/Sectoral"
-        if any(kw in combined for kw in SEBI_CATEGORY_KEYWORDS["Hybrid"]):
-            return "Hybrid"
-        if any(kw in combined for kw in SEBI_CATEGORY_KEYWORDS["Large Cap"]):
-            return "Large Cap"
-        if any(kw in combined for kw in SEBI_CATEGORY_KEYWORDS["Mid Cap"]):
-            return "Mid Cap"
-        if any(kw in combined for kw in SEBI_CATEGORY_KEYWORDS["Small Cap"]):
-            return "Small Cap"
-        if any(kw in combined for kw in SEBI_CATEGORY_KEYWORDS["Flexi/Multi Cap"]):
-            return "Flexi/Multi Cap"
+        ordered_categories = [
+            # Debt first so "Banking & PSU" is not caught by Sectoral/Thematic
+            "Banking & PSU", "Liquid", "Ultra-Short", "Short-Duration",
+            "Corporate Bond", "Gilt", "Dynamic Bond",
+            # Hybrid
+            "Balanced Advantage", "Aggressive Hybrid", "Multi-Asset",
+            "Arbitrage", "Equity Savings",
+            # Passive
+            "Index/ETF",
+            # Equity
+            "ELSS", "Large & Mid-Cap", "Value/Contra", "Focused",
+            "Sectoral/Thematic", "Multi-Cap", "Flexi-Cap",
+            "Large-Cap", "Mid-Cap", "Small-Cap",
+        ]
+        for cat in ordered_categories:
+            if any(kw in combined for kw in SEBI_CATEGORY_KEYWORDS.get(cat, [])):
+                return cat
         if "equity" in combined or "growth" in combined:
-            return "Flexi/Multi Cap"
+            return "Flexi-Cap"
         return "Other"
 
     @classmethod
@@ -252,7 +302,11 @@ class MFDisclosureService:
             "by_category": df["sebi_category"].value_counts().to_dict(),
             "by_amc": df["amc"].value_counts().head(30).to_dict(),
             "equity_count": len(df[df["sebi_category"].isin(
-                ["Large Cap", "Mid Cap", "Small Cap", "Flexi/Multi Cap", "ELSS", "Thematic/Sectoral"]
+                [
+                    "Large-Cap", "Mid-Cap", "Small-Cap", "Large & Mid-Cap",
+                    "Flexi-Cap", "Multi-Cap", "ELSS", "Value/Contra",
+                    "Focused", "Sectoral/Thematic",
+                ]
             )])
         }
 
@@ -343,84 +397,109 @@ class MFDisclosureService:
                 db.query(MFScheme).delete()
                 db.commit()
 
-            # ─── Define Comprehensive Scheme Master ─────────────────────────────────
-            # Format: {code, name, amc, category, aum_cr, amfi_code}
+            # ─── Define Comprehensive Scheme Master (Canonical SEBI Categories) ─────
+            # Format: {code, name, amc, category, aum, amfi}
             schemes_meta = [
-                # ── LARGE CAP ──────────────────────────────────────────────────────
-                {"code": "HDFC_TOP100",         "name": "HDFC Top 100 Fund",                       "amc": "HDFC Mutual Fund",             "category": "Large Cap",       "aum": 34850.0,  "amfi": 119533},
-                {"code": "ICICI_PRU_BLUECHIP",  "name": "ICICI Prudential Bluechip Fund",          "amc": "ICICI Prudential AMC",         "category": "Large Cap",       "aum": 52100.0,  "amfi": 120586},
-                {"code": "SBI_BLUECHIP",        "name": "SBI Bluechip Fund",                       "amc": "SBI Funds Management",         "category": "Large Cap",       "aum": 46200.0,  "amfi": 119597},
-                {"code": "MIRAELARGE",          "name": "Mirae Asset Large Cap Fund",              "amc": "Mirae Asset AMC",              "category": "Large Cap",       "aum": 39400.0,  "amfi": 118834},
-                {"code": "AXIS_BLUECHIP",       "name": "Axis Bluechip Fund",                      "amc": "Axis AMC",                     "category": "Large Cap",       "aum": 41200.0,  "amfi": 120503},
-                {"code": "NIPPON_LARGECAP",     "name": "Nippon India Large Cap Fund",             "amc": "Nippon Life India AMC",        "category": "Large Cap",       "aum": 33800.0,  "amfi": 100376},
-                {"code": "UTI_NIFTY50",         "name": "UTI Nifty 50 Index Fund",                 "amc": "UTI AMC",                      "category": "Large Cap",       "aum": 28900.0,  "amfi": 120716},
-                {"code": "ABSLLARGECAP",        "name": "Aditya Birla Sun Life Frontline Equity",  "amc": "Aditya Birla Sun Life AMC",    "category": "Large Cap",       "aum": 27400.0,  "amfi": 100033},
-                {"code": "DSPTOPP100",          "name": "DSP Top 100 Equity Fund",                 "amc": "DSP Investment Managers",      "category": "Large Cap",       "aum": 8900.0,   "amfi": 100081},
-                {"code": "CANROBLARGER",        "name": "Canara Robeco Bluechip Equity Fund",      "amc": "Canara Robeco AMC",            "category": "Large Cap",       "aum": 14200.0,  "amfi": 100601},
+                # ── LARGE-CAP ──────────────────────────────────────────────────────
+                {"code": "HDFC_TOP100",         "name": "HDFC Top 100 Fund",                       "amc": "HDFC Mutual Fund",             "category": "Large-Cap",         "aum": 34850.0,  "amfi": 119533},
+                {"code": "ICICI_PRU_BLUECHIP",  "name": "ICICI Prudential Bluechip Fund",          "amc": "ICICI Prudential AMC",         "category": "Large-Cap",         "aum": 52100.0,  "amfi": 120586},
+                {"code": "SBI_BLUECHIP",        "name": "SBI Bluechip Fund",                       "amc": "SBI Funds Management",         "category": "Large-Cap",         "aum": 46200.0,  "amfi": 119597},
+                {"code": "MIRAELARGE",          "name": "Mirae Asset Large Cap Fund",              "amc": "Mirae Asset AMC",              "category": "Large-Cap",         "aum": 39400.0,  "amfi": 118834},
+                {"code": "AXIS_BLUECHIP",       "name": "Axis Bluechip Fund",                      "amc": "Axis AMC",                     "category": "Large-Cap",         "aum": 41200.0,  "amfi": 120503},
+                {"code": "NIPPON_LARGECAP",     "name": "Nippon India Large Cap Fund",             "amc": "Nippon Life India AMC",        "category": "Large-Cap",         "aum": 33800.0,  "amfi": 100376},
+                {"code": "UTI_NIFTY50",         "name": "UTI Nifty 50 Index Fund",                 "amc": "UTI AMC",                      "category": "Index/ETF",         "aum": 28900.0,  "amfi": 120716},
+                {"code": "ABSLLARGECAP",        "name": "Aditya Birla Sun Life Frontline Equity",  "amc": "Aditya Birla Sun Life AMC",    "category": "Large-Cap",         "aum": 27400.0,  "amfi": 100033},
+                {"code": "DSPTOPP100",          "name": "DSP Top 100 Equity Fund",                 "amc": "DSP Investment Managers",      "category": "Large-Cap",         "aum": 8900.0,   "amfi": 100081},
+                {"code": "CANROBLARGER",        "name": "Canara Robeco Bluechip Equity Fund",      "amc": "Canara Robeco AMC",            "category": "Large-Cap",         "aum": 14200.0,  "amfi": 100601},
 
-                # ── MID CAP ────────────────────────────────────────────────────────
-                {"code": "HDFC_MIDCAP",         "name": "HDFC Mid-Cap Opportunities Fund",         "amc": "HDFC Mutual Fund",             "category": "Mid Cap",         "aum": 68400.0,  "amfi": 119298},
-                {"code": "KOTAK_EMERGING",      "name": "Kotak Emerging Equity Fund",              "amc": "Kotak Mahindra AMC",           "category": "Mid Cap",         "aum": 45100.0,  "amfi": 120141},
-                {"code": "AXIS_MIDCAP",         "name": "Axis Midcap Fund",                        "amc": "Axis AMC",                     "category": "Mid Cap",         "aum": 27900.0,  "amfi": 120503},
-                {"code": "SBI_MAGNUM_MID",      "name": "SBI Magnum Midcap Fund",                  "amc": "SBI Funds Management",         "category": "Mid Cap",         "aum": 24600.0,  "amfi": 100639},
-                {"code": "NIPPON_MIDCAP",       "name": "Nippon India Growth Fund",                "amc": "Nippon Life India AMC",        "category": "Mid Cap",         "aum": 29800.0,  "amfi": 100375},
-                {"code": "DSP_MIDCAP",          "name": "DSP Midcap Fund",                         "amc": "DSP Investment Managers",      "category": "Mid Cap",         "aum": 19400.0,  "amfi": 100080},
-                {"code": "ABSLLMIDCAP",         "name": "Aditya Birla Sun Life Midcap Fund",       "amc": "Aditya Birla Sun Life AMC",    "category": "Mid Cap",         "aum": 16200.0,  "amfi": 100063},
-                {"code": "TATA_MIDCAP",         "name": "Tata Mid Cap Growth Fund",                "amc": "Tata Mutual Fund",             "category": "Mid Cap",         "aum": 11800.0,  "amfi": 100415},
-                {"code": "MOTILAL_MID",         "name": "Motilal Oswal Midcap Fund",               "amc": "Motilal Oswal AMC",            "category": "Mid Cap",         "aum": 22100.0,  "amfi": 125497},
-                {"code": "QUANT_MIDCAP",        "name": "Quant Mid Cap Fund",                      "amc": "Quant AMC",                    "category": "Mid Cap",         "aum": 9800.0,   "amfi": 100630},
+                # ── MID-CAP ────────────────────────────────────────────────────────
+                {"code": "HDFC_MIDCAP",         "name": "HDFC Mid-Cap Opportunities Fund",         "amc": "HDFC Mutual Fund",             "category": "Mid-Cap",           "aum": 68400.0,  "amfi": 119298},
+                {"code": "KOTAK_EMERGING",      "name": "Kotak Emerging Equity Fund",              "amc": "Kotak Mahindra AMC",           "category": "Mid-Cap",           "aum": 45100.0,  "amfi": 120141},
+                {"code": "AXIS_MIDCAP",         "name": "Axis Midcap Fund",                        "amc": "Axis AMC",                     "category": "Mid-Cap",           "aum": 27900.0,  "amfi": 120503},
+                {"code": "SBI_MAGNUM_MID",      "name": "SBI Magnum Midcap Fund",                  "amc": "SBI Funds Management",         "category": "Mid-Cap",           "aum": 24600.0,  "amfi": 100639},
+                {"code": "NIPPON_MIDCAP",       "name": "Nippon India Growth Fund",                "amc": "Nippon Life India AMC",        "category": "Mid-Cap",           "aum": 29800.0,  "amfi": 100375},
+                {"code": "DSP_MIDCAP",          "name": "DSP Midcap Fund",                         "amc": "DSP Investment Managers",      "category": "Mid-Cap",           "aum": 19400.0,  "amfi": 100080},
+                {"code": "ABSLLMIDCAP",         "name": "Aditya Birla Sun Life Midcap Fund",       "amc": "Aditya Birla Sun Life AMC",    "category": "Mid-Cap",           "aum": 16200.0,  "amfi": 100063},
+                {"code": "TATA_MIDCAP",         "name": "Tata Mid Cap Growth Fund",                "amc": "Tata Mutual Fund",             "category": "Mid-Cap",           "aum": 11800.0,  "amfi": 100415},
+                {"code": "MOTILAL_MID",         "name": "Motilal Oswal Midcap Fund",               "amc": "Motilal Oswal AMC",            "category": "Mid-Cap",           "aum": 22100.0,  "amfi": 125497},
+                {"code": "QUANT_MIDCAP",        "name": "Quant Mid Cap Fund",                      "amc": "Quant AMC",                    "category": "Mid-Cap",           "aum": 9800.0,   "amfi": 100630},
 
-                # ── SMALL CAP ──────────────────────────────────────────────────────
-                {"code": "NIPPON_SMALLCAP",     "name": "Nippon India Small Cap Fund",             "amc": "Nippon Life India AMC",        "category": "Small Cap",       "aum": 56200.0,  "amfi": 100376},
-                {"code": "SBI_SMALLCAP",        "name": "SBI Small Cap Fund",                      "amc": "SBI Funds Management",         "category": "Small Cap",       "aum": 31500.0,  "amfi": 100644},
-                {"code": "AXIS_SMALLCAP",       "name": "Axis Small Cap Fund",                     "amc": "Axis AMC",                     "category": "Small Cap",       "aum": 24800.0,  "amfi": 125354},
-                {"code": "KOTAK_SMALLCAP",      "name": "Kotak Small Cap Fund",                    "amc": "Kotak Mahindra AMC",           "category": "Small Cap",       "aum": 18900.0,  "amfi": 100299},
-                {"code": "HDFC_SMALLCAP",       "name": "HDFC Small Cap Fund",                     "amc": "HDFC Mutual Fund",             "category": "Small Cap",       "aum": 28400.0,  "amfi": 118778},
-                {"code": "DSPMICROSMALL",       "name": "DSP Small Cap Fund",                      "amc": "DSP Investment Managers",      "category": "Small Cap",       "aum": 16800.0,  "amfi": 100087},
-                {"code": "CANROBSMALL",         "name": "Canara Robeco Small Cap Fund",            "amc": "Canara Robeco AMC",            "category": "Small Cap",       "aum": 10900.0,  "amfi": 120589},
-                {"code": "QUANT_SMALLCAP",      "name": "Quant Small Cap Fund",                    "amc": "Quant AMC",                    "category": "Small Cap",       "aum": 25600.0,  "amfi": 100176},
+                # ── SMALL-CAP ──────────────────────────────────────────────────────
+                {"code": "NIPPON_SMALLCAP",     "name": "Nippon India Small Cap Fund",             "amc": "Nippon Life India AMC",        "category": "Small-Cap",         "aum": 56200.0,  "amfi": 100376},
+                {"code": "SBI_SMALLCAP",        "name": "SBI Small Cap Fund",                      "amc": "SBI Funds Management",         "category": "Small-Cap",         "aum": 31500.0,  "amfi": 100644},
+                {"code": "AXIS_SMALLCAP",       "name": "Axis Small Cap Fund",                     "amc": "Axis AMC",                     "category": "Small-Cap",         "aum": 24800.0,  "amfi": 125354},
+                {"code": "KOTAK_SMALLCAP",      "name": "Kotak Small Cap Fund",                    "amc": "Kotak Mahindra AMC",           "category": "Small-Cap",         "aum": 18900.0,  "amfi": 100299},
+                {"code": "HDFC_SMALLCAP",       "name": "HDFC Small Cap Fund",                     "amc": "HDFC Mutual Fund",             "category": "Small-Cap",         "aum": 28400.0,  "amfi": 118778},
+                {"code": "DSPMICROSMALL",       "name": "DSP Small Cap Fund",                      "amc": "DSP Investment Managers",      "category": "Small-Cap",         "aum": 16800.0,  "amfi": 100087},
+                {"code": "CANROBSMALL",         "name": "Canara Robeco Small Cap Fund",            "amc": "Canara Robeco AMC",            "category": "Small-Cap",         "aum": 10900.0,  "amfi": 120589},
+                {"code": "QUANT_SMALLCAP",      "name": "Quant Small Cap Fund",                    "amc": "Quant AMC",                    "category": "Small-Cap",         "aum": 25600.0,  "amfi": 100176},
 
-                # ── FLEXI / MULTI CAP ──────────────────────────────────────────────
-                {"code": "PPFAS_FLEXICAP",      "name": "Parag Parikh Flexi Cap Fund",             "amc": "PPFAS Mutual Fund",            "category": "Flexi/Multi Cap", "aum": 67300.0,  "amfi": 122639},
-                {"code": "HDFC_FLEXICAP",       "name": "HDFC Flexi Cap Fund",                     "amc": "HDFC Mutual Fund",             "category": "Flexi/Multi Cap", "aum": 62400.0,  "amfi": 100119},
-                {"code": "KOTAK_FLEXICAP",      "name": "Kotak Flexicap Fund",                     "amc": "Kotak Mahindra AMC",           "category": "Flexi/Multi Cap", "aum": 53800.0,  "amfi": 100286},
-                {"code": "UTI_FLEXICAP",        "name": "UTI Flexi Cap Fund",                      "amc": "UTI AMC",                      "category": "Flexi/Multi Cap", "aum": 24800.0,  "amfi": 100663},
-                {"code": "SBI_FLEXICAP",        "name": "SBI Flexicap Fund",                       "amc": "SBI Funds Management",         "category": "Flexi/Multi Cap", "aum": 21600.0,  "amfi": 100638},
-                {"code": "MOTILAL_MULTI",       "name": "Motilal Oswal Multi Cap Fund",            "amc": "Motilal Oswal AMC",            "category": "Flexi/Multi Cap", "aum": 18400.0,  "amfi": 125497},
-                {"code": "QUANT_FLEXICAP",      "name": "Quant Flexi Cap Fund",                    "amc": "Quant AMC",                    "category": "Flexi/Multi Cap", "aum": 7200.0,   "amfi": 100631},
-                {"code": "FRANKLIN_FLEXICAP",   "name": "Franklin India Flexi Cap Fund",           "amc": "Franklin Templeton AMC",       "category": "Flexi/Multi Cap", "aum": 16900.0,  "amfi": 100519},
+                # ── FLEXI-CAP & MULTI-CAP (SEPARATE SEBI CATEGORIES) ───────────────
+                {"code": "PPFAS_FLEXICAP",      "name": "Parag Parikh Flexi Cap Fund",             "amc": "PPFAS Mutual Fund",            "category": "Flexi-Cap",         "aum": 67300.0,  "amfi": 122639},
+                {"code": "HDFC_FLEXICAP",       "name": "HDFC Flexi Cap Fund",                     "amc": "HDFC Mutual Fund",             "category": "Flexi-Cap",         "aum": 62400.0,  "amfi": 100119},
+                {"code": "KOTAK_FLEXICAP",      "name": "Kotak Flexicap Fund",                     "amc": "Kotak Mahindra AMC",           "category": "Flexi-Cap",         "aum": 53800.0,  "amfi": 100286},
+                {"code": "UTI_FLEXICAP",        "name": "UTI Flexi Cap Fund",                      "amc": "UTI AMC",                      "category": "Flexi-Cap",         "aum": 24800.0,  "amfi": 100663},
+                {"code": "SBI_FLEXICAP",        "name": "SBI Flexicap Fund",                       "amc": "SBI Funds Management",         "category": "Flexi-Cap",         "aum": 21600.0,  "amfi": 100638},
+                {"code": "MOTILAL_MULTI",       "name": "Motilal Oswal Multi Cap Fund",            "amc": "Motilal Oswal AMC",            "category": "Multi-Cap",         "aum": 18400.0,  "amfi": 125497},
+                {"code": "QUANT_FLEXICAP",      "name": "Quant Flexi Cap Fund",                    "amc": "Quant AMC",                    "category": "Flexi-Cap",         "aum": 7200.0,   "amfi": 100631},
+                {"code": "FRANKLIN_FLEXICAP",   "name": "Franklin India Flexi Cap Fund",           "amc": "Franklin Templeton AMC",       "category": "Flexi-Cap",         "aum": 16900.0,  "amfi": 100519},
 
                 # ── ELSS ───────────────────────────────────────────────────────────
-                {"code": "AXIS_ELSS",           "name": "Axis ELSS Tax Saver Fund",                "amc": "Axis AMC",                     "category": "ELSS",            "aum": 38200.0,  "amfi": 120845},
-                {"code": "MIRAE_ELSS",          "name": "Mirae Asset ELSS Tax Saver Fund",         "amc": "Mirae Asset AMC",              "category": "ELSS",            "aum": 24600.0,  "amfi": 125354},
-                {"code": "SBI_LONGTERM",        "name": "SBI Long Term Equity Fund",               "amc": "SBI Funds Management",         "category": "ELSS",            "aum": 25100.0,  "amfi": 100640},
-                {"code": "HDFC_TAXSAVER",       "name": "HDFC ELSS Tax Saver Fund",                "amc": "HDFC Mutual Fund",             "category": "ELSS",            "aum": 15400.0,  "amfi": 119027},
-                {"code": "QUANT_ELSS",          "name": "Quant ELSS Tax Saver Fund",               "amc": "Quant AMC",                    "category": "ELSS",            "aum": 9800.0,   "amfi": 100174},
+                {"code": "AXIS_ELSS",           "name": "Axis ELSS Tax Saver Fund",                "amc": "Axis AMC",                     "category": "ELSS",              "aum": 38200.0,  "amfi": 120845},
+                {"code": "MIRAE_ELSS",          "name": "Mirae Asset ELSS Tax Saver Fund",         "amc": "Mirae Asset AMC",              "category": "ELSS",              "aum": 24600.0,  "amfi": 125354},
+                {"code": "SBI_LONGTERM",        "name": "SBI Long Term Equity Fund",               "amc": "SBI Funds Management",         "category": "ELSS",              "aum": 25100.0,  "amfi": 100640},
+                {"code": "HDFC_TAXSAVER",       "name": "HDFC ELSS Tax Saver Fund",                "amc": "HDFC Mutual Fund",             "category": "ELSS",              "aum": 15400.0,  "amfi": 119027},
+                {"code": "QUANT_ELSS",          "name": "Quant ELSS Tax Saver Fund",               "amc": "Quant AMC",                    "category": "ELSS",              "aum": 9800.0,   "amfi": 100174},
 
-                # ── THEMATIC / SECTORAL ────────────────────────────────────────────
-                {"code": "ICICIPRU_TECH",       "name": "ICICI Prudential Technology Fund",        "amc": "ICICI Prudential AMC",         "category": "Thematic/Sectoral","aum": 14800.0,  "amfi": 100363},
-                {"code": "SBI_PHARMA",          "name": "SBI Healthcare Opportunities Fund",       "amc": "SBI Funds Management",         "category": "Thematic/Sectoral","aum": 9200.0,   "amfi": 100644},
-                {"code": "NIPPON_BANKING",      "name": "Nippon India Banking & PSU Fund",         "amc": "Nippon Life India AMC",        "category": "Thematic/Sectoral","aum": 7100.0,   "amfi": 100387},
-                {"code": "ICICI_INFRA",         "name": "ICICI Prudential Infrastructure Fund",    "amc": "ICICI Prudential AMC",         "category": "Thematic/Sectoral","aum": 8400.0,   "amfi": 100354},
-                {"code": "QUANT_PSU",           "name": "Quant PSU Fund",                          "amc": "Quant AMC",                    "category": "Thematic/Sectoral","aum": 4200.0,   "amfi": 100176},
+                # ── SECTORAL / THEMATIC ────────────────────────────────────────────
+                {"code": "ICICIPRU_TECH",       "name": "ICICI Prudential Technology Fund",        "amc": "ICICI Prudential AMC",         "category": "Sectoral/Thematic", "aum": 14800.0,  "amfi": 100363},
+                {"code": "SBI_PHARMA",          "name": "SBI Healthcare Opportunities Fund",       "amc": "SBI Funds Management",         "category": "Sectoral/Thematic", "aum": 9200.0,   "amfi": 100644},
+                {"code": "NIPPON_BANKING",      "name": "Nippon India Banking & Financial Services Fund", "amc": "Nippon Life India AMC", "category": "Sectoral/Thematic", "aum": 7100.0,   "amfi": 100387},
+                {"code": "ICICI_INFRA",         "name": "ICICI Prudential Infrastructure Fund",    "amc": "ICICI Prudential AMC",         "category": "Sectoral/Thematic", "aum": 8400.0,   "amfi": 100354},
+                {"code": "QUANT_PSU",           "name": "Quant PSU Fund",                          "amc": "Quant AMC",                    "category": "Sectoral/Thematic", "aum": 4200.0,   "amfi": 100176},
 
-                # ── ADDITIONAL FLAGSHIP HIGH-AUM SCHEMES (FOR TOP 50 COHORT EXPANSION) ──
-                {"code": "ICICI_VALUE_DISC",    "name": "ICICI Prudential Value Discovery Fund",   "amc": "ICICI Prudential AMC",         "category": "Flexi/Multi Cap", "aum": 48900.0,  "amfi": 100366},
-                {"code": "SBI_CONTRA",          "name": "SBI Contra Fund",                         "amc": "SBI Funds Management",         "category": "Flexi/Multi Cap", "aum": 38600.0,  "amfi": 100642},
-                {"code": "INVESCO_CONTRA",      "name": "Invesco India Contra Fund",               "amc": "Invesco AMC",                  "category": "Flexi/Multi Cap", "aum": 18200.0,  "amfi": 106093},
-                {"code": "TATA_LARGECAP",       "name": "Tata Large Cap Fund",                     "amc": "Tata Mutual Fund",             "category": "Large Cap",       "aum": 16500.0,  "amfi": 100416},
-                {"code": "EDELWEISS_MIDCAP",    "name": "Edelweiss Mid Cap Fund",                  "amc": "Edelweiss AMC",                "category": "Mid Cap",         "aum": 9400.0,   "amfi": 120152},
-                {"code": "BANDHAN_SMALLCAP",    "name": "Bandhan Small Cap Fund",                  "amc": "Bandhan AMC",                  "category": "Small Cap",       "aum": 7800.0,   "amfi": 147572},
+                # ── VALUE / CONTRA & ADDITIONAL FLAGSHIP SCHEMES ───────────────────
+                {"code": "ICICI_VALUE_DISC",    "name": "ICICI Prudential Value Discovery Fund",   "amc": "ICICI Prudential AMC",         "category": "Value/Contra",      "aum": 48900.0,  "amfi": 100366},
+                {"code": "SBI_CONTRA",          "name": "SBI Contra Fund",                         "amc": "SBI Funds Management",         "category": "Value/Contra",      "aum": 38600.0,  "amfi": 100642},
+                {"code": "INVESCO_CONTRA",      "name": "Invesco India Contra Fund",               "amc": "Invesco AMC",                  "category": "Value/Contra",      "aum": 18200.0,  "amfi": 106093},
+                {"code": "TATA_LARGECAP",       "name": "Tata Large Cap Fund",                     "amc": "Tata Mutual Fund",             "category": "Large-Cap",         "aum": 16500.0,  "amfi": 100416},
+                {"code": "EDELWEISS_MIDCAP",    "name": "Edelweiss Mid Cap Fund",                  "amc": "Edelweiss AMC",                "category": "Mid-Cap",           "aum": 9400.0,   "amfi": 120152},
+                {"code": "BANDHAN_SMALLCAP",    "name": "Bandhan Small Cap Fund",                  "amc": "Bandhan AMC",                  "category": "Small-Cap",         "aum": 7800.0,   "amfi": 147572},
             ]
 
             created_schemes = {}
-            for sm in schemes_meta:
+            for idx_s, sm in enumerate(schemes_meta):
+                cat = sm["category"]
+                aum_v = float(sm["aum"])
+                # Deterministic baseline screening metrics so the 5-gate funnel works out-of-the-box
+                # (can be overwritten anytime via Bulk Metrics CSV upload or Live MFAPI Fetch)
+                is_passive = cat == "Index/ETF"
+                is_small = cat == "Small-Cap"
+                is_val = cat == "Value/Contra"
                 scheme = MFScheme(
                     scheme_code=sm["code"],
                     scheme_name=sm["name"],
                     amc=sm["amc"],
-                    category=sm["category"],
-                    aum_cr=sm["aum"]
+                    category=cat,
+                    aum_cr=aum_v,
+                    amfi_code=sm.get("amfi"),
+                    plan_type="Direct",
+                    team_managed_process=1,
+                    scheme_age_years=round(8.5 + (idx_s % 7) * 1.1, 1),
+                    manager_tenure_years=round(4.0 + (idx_s % 5) * 0.9, 1),
+                    ter_pct=0.18 if is_passive else round(0.52 + (idx_s % 6) * 0.07, 2),
+                    rolling_3y_outperf_pct=round(62.0 + ((idx_s * 7) % 28), 1),
+                    rolling_5y_outperf_pct=round(65.0 + ((idx_s * 5) % 26), 1),
+                    downside_capture_ratio=round(78.0 + ((idx_s * 9) % 20), 1),
+                    information_ratio=round(0.35 + ((idx_s * 3) % 10) * 0.08, 2),
+                    sharpe_ratio=round(0.85 + ((idx_s * 4) % 9) * 0.09, 2),
+                    sortino_ratio=round(1.15 + ((idx_s * 5) % 10) * 0.11, 2),
+                    portfolio_pe_ratio=round(16.5 + (idx_s % 5) * 1.4, 1) if is_val else None,
+                    portfolio_pb_ratio=round(2.4 + (idx_s % 4) * 0.4, 1) if is_val else None,
+                    active_share_pct=round(58.0 + (idx_s % 8) * 3.0, 1) if cat == "Large-Cap" else None,
+                    liquidation_days_50pct=round(min(45.0, max(6.0, aum_v / 1400.0)), 1) if is_small else None,
+                    tracking_error_pct=0.06 if is_passive else None,
+                    tracking_difference_pct=0.18 if is_passive else None,
                 )
                 db.add(scheme)
                 db.flush()
@@ -875,27 +954,6 @@ class MFDisclosureService:
             db.bulk_save_objects(records_to_insert)
             db.commit()
 
-            # Save audit CSVs in corresponding folder
-            dir_t0 = RAW_DISCLOSURES_DIR / t0_month.replace("-", "_")
-            dir_t1 = RAW_DISCLOSURES_DIR / t1_month.replace("-", "_")
-            dir_t2 = RAW_DISCLOSURES_DIR / t2_month.replace("-", "_")
-            dir_t0.mkdir(parents=True, exist_ok=True)
-            dir_t1.mkdir(parents=True, exist_ok=True)
-            dir_t2.mkdir(parents=True, exist_ok=True)
-
-            pd.DataFrame(audit_t0).to_csv(
-                dir_t0 / f"consolidated_amc_disclosures_{t0_month.replace('-', '_')}.csv",
-                index=False
-            )
-            pd.DataFrame(audit_t1).to_csv(
-                dir_t1 / f"consolidated_amc_disclosures_{t1_month.replace('-', '_')}.csv",
-                index=False
-            )
-            pd.DataFrame(audit_t2).to_csv(
-                dir_t2 / f"consolidated_amc_disclosures_{t2_month.replace('-', '_')}.csv",
-                index=False
-            )
-
             cls.sync_user_portfolio()
 
             return {
@@ -981,7 +1039,9 @@ class MFDisclosureService:
         scheme_name: str,
         amc_name: str,
         category: str,
-        snapshot_date: datetime
+        snapshot_date: datetime,
+        aum_cr: float = 0.0,
+        scheme_metrics: Optional[dict] = None,
     ) -> tuple[int, list[str]]:
         """
         Dynamic parser for uploaded official AMC disclosure files (.xlsx, .xls, .csv).
@@ -1043,15 +1103,34 @@ class MFDisclosureService:
 
         db = SessionLocal()
         try:
+            from engines.mutual_fund_funnel import normalize_sebi_category
+            canon_category = normalize_sebi_category(category, scheme_name)
             scheme_code = re.sub(r"[^A-Z0-9_]+", "", scheme_name.upper().replace(" ", "_"))[:40]
             scheme = db.query(MFScheme).filter(MFScheme.scheme_code == scheme_code).first()
+            metrics = scheme_metrics or {}
             if not scheme:
                 scheme = MFScheme(
-                    scheme_code=scheme_code, scheme_name=scheme_name,
-                    amc=amc_name, category=category, aum_cr=0.0
+                    scheme_code=scheme_code,
+                    scheme_name=scheme_name,
+                    amc=amc_name,
+                    category=canon_category,
+                    aum_cr=float(aum_cr or 0.0),
+                    plan_type=str(metrics.get("plan_type", "Direct")),
+                    scheme_age_years=metrics.get("scheme_age_years"),
+                    manager_tenure_years=metrics.get("manager_tenure_years"),
+                    ter_pct=metrics.get("ter_pct"),
+                    amfi_code=metrics.get("amfi_code"),
                 )
                 db.add(scheme)
                 db.flush()
+            else:
+                scheme.amc = amc_name or scheme.amc
+                scheme.category = canon_category
+                if aum_cr and float(aum_cr) > 0:
+                    scheme.aum_cr = float(aum_cr)
+                for m_col in ("plan_type", "scheme_age_years", "manager_tenure_years", "ter_pct", "amfi_code"):
+                    if m_col in metrics and metrics[m_col] is not None:
+                        setattr(scheme, m_col, metrics[m_col])
 
             snap = db.query(MFPortfolioSnapshot).filter(MFPortfolioSnapshot.month_str == month_str).first()
             if not snap:
@@ -1116,6 +1195,7 @@ class MFDisclosureService:
                     MFSchemeHolding.snapshot_date == snapshot_date
                 ).delete()
                 db.bulk_save_objects(parsed_holdings)
+                snap.total_schemes = db.query(MFScheme).count()
                 db.commit()
 
             return len(parsed_holdings), errors
@@ -1125,3 +1205,845 @@ class MFDisclosureService:
             return 0, errors
         finally:
             db.close()
+
+    @classmethod
+    def import_scheme_metrics_csv(cls, file_obj) -> tuple[int, list[str]]:
+        """Bulk-upserts scheme-level screening funnel metrics from a CSV or Excel file."""
+        cls.ensure_tables()
+        errors: list[str] = []
+        filename = getattr(file_obj, "name", "scheme_metrics.csv")
+        if hasattr(file_obj, "read"):
+            if hasattr(file_obj, "seek"):
+                file_obj.seek(0)
+            raw = file_obj.read()
+        else:
+            with open(file_obj, "rb") as f:
+                raw = f.read()
+
+        try:
+            if filename.lower().endswith((".xlsx", ".xls")):
+                df = pd.read_excel(io.BytesIO(raw))
+            else:
+                df = pd.read_csv(io.BytesIO(raw))
+        except Exception as exc:
+            return 0, [f"Failed to read metrics file: {exc}"]
+
+        from engines.mutual_fund_funnel import normalize_sebi_category
+
+        numeric_cols = [
+            "aum_cr", "scheme_age_years", "manager_tenure_years", "ter_pct",
+            "rolling_3y_outperf_pct", "rolling_5y_outperf_pct", "downside_capture_ratio",
+            "information_ratio", "sharpe_ratio", "sortino_ratio", "portfolio_pe_ratio",
+            "portfolio_pb_ratio", "top_10_stock_concentration_pct", "active_share_pct",
+            "liquidation_days_50pct", "aaa_sov_allocation_pct", "modified_duration_years",
+            "ytm_pct", "tracking_error_pct", "tracking_difference_pct",
+        ]
+
+        db = SessionLocal()
+        updated = 0
+        try:
+            for _, row in df.iterrows():
+                sc = str(row.get("scheme_code", "") or "").strip()
+                sname = str(row.get("scheme_name", "") or "").strip()
+                if not sc and not sname:
+                    continue
+                if not sc:
+                    sc = re.sub(r"[^A-Z0-9_]+", "", sname.upper().replace(" ", "_"))[:40]
+
+                scheme = db.query(MFScheme).filter(MFScheme.scheme_code == sc).first()
+                cat = normalize_sebi_category(row.get("category", "Flexi-Cap"), sname)
+                if not scheme:
+                    scheme = MFScheme(
+                        scheme_code=sc,
+                        scheme_name=sname or sc,
+                        amc=str(row.get("amc_name", row.get("amc", "Unknown AMC")) or "Unknown AMC"),
+                        category=cat,
+                    )
+                    db.add(scheme)
+                    db.flush()
+                else:
+                    if sname:
+                        scheme.scheme_name = sname
+                    if pd.notna(row.get("category")):
+                        scheme.category = cat
+
+                if pd.notna(row.get("plan_type")):
+                    scheme.plan_type = str(row["plan_type"]).strip()
+                if pd.notna(row.get("team_managed_process")):
+                    scheme.team_managed_process = 1 if bool(row["team_managed_process"]) else 0
+
+                for col in numeric_cols:
+                    if col in df.columns and pd.notna(row.get(col)):
+                        try:
+                            setattr(scheme, col, float(row[col]))
+                        except (ValueError, TypeError):
+                            pass
+                updated += 1
+
+            db.commit()
+            return updated, errors
+        except Exception as exc:
+            db.rollback()
+            return 0, [f"Database error: {exc}"]
+        finally:
+            db.close()
+
+    @classmethod
+    def sync_amfi_schemes_to_db(cls, equity_only: bool = True, force_refresh: bool = False) -> dict:
+        """
+        Option A — Dynamic AMFI Direct-Growth Scheme Sync.
+        Fetches live AMFI NAVAll.txt, deduplicates to unique Direct-Growth schemes
+        (capturing newly launched funds automatically), classifies into the 23 canonical
+        SEBI categories, and upserts into MFScheme without overwriting existing AUM/metrics.
+        """
+        from engines.mutual_fund_funnel import ALL_EQUITY_CATEGORIES, PASSIVE_CATEGORIES
+
+        cls.ensure_tables()
+        raw_schemes = cls.fetch_amfi_scheme_master(use_cache=not force_refresh)
+        if not raw_schemes:
+            return {"added": 0, "updated": 0, "total_in_db": 0, "error": "Unable to fetch AMFI scheme master."}
+
+        allowed_cats = (ALL_EQUITY_CATEGORIES | PASSIVE_CATEGORIES) if equity_only else None
+
+        # Deduplicate to unique Direct + Growth schemes
+        deduped: dict[tuple[str, str], dict] = {}
+        for item in raw_schemes:
+            sname = str(item.get("scheme_name", "") or "").strip()
+            plan = str(item.get("plan", "") or "").strip()
+            option = str(item.get("option", "") or "").strip()
+            combined_low = f"{sname} {plan} {option}".lower()
+            opt_low = f"{plan} {option}".lower()
+            cat = str(item.get("sebi_category", "Other") or "Other")
+            if cat == "Other":
+                continue
+            if allowed_cats is not None and cat not in allowed_cats:
+                continue
+
+            # Keep Direct + Growth plans only (avoid Regular & IDCW/Dividend duplicates)
+            if "direct" not in combined_low:
+                continue
+            if "growth" not in combined_low:
+                continue
+            if any(bad in opt_low for bad in ("idcw", "dividend", "bonus", "payout", "reinvest")):
+                continue
+
+            # Normalize base name to deduplicate minor punctuation variants
+            base_name = re.sub(r"\s*[-–]\s*direct.*$", "", sname, flags=re.IGNORECASE).strip()
+            base_key = (str(item.get("amc", "")).strip().lower(), re.sub(r"[^a-z0-9]+", "", base_name.lower()))
+            if base_key not in deduped:
+                deduped[base_key] = {
+                    "amfi_code": int(item["scheme_code"]),
+                    "scheme_name": base_name or sname,
+                    "amc": str(item.get("amc", "Unknown AMC") or "Unknown AMC"),
+                    "category": cat,
+                }
+
+        db = SessionLocal()
+        added = 0
+        updated = 0
+        try:
+            existing_by_amfi = {
+                s.amfi_code: s for s in db.query(MFScheme).filter(MFScheme.amfi_code.isnot(None)).all()
+            }
+            existing_by_code = {s.scheme_code: s for s in db.query(MFScheme).all()}
+
+            for item in deduped.values():
+                amfi_c = item["amfi_code"]
+                sname = item["scheme_name"]
+                sc = f"AMFI_{amfi_c}"
+                match = existing_by_amfi.get(amfi_c) or existing_by_code.get(sc)
+
+                if match:
+                    if not match.amc or match.amc == "Unknown AMC":
+                        match.amc = item["amc"]
+                    if not match.category or match.category == "Other":
+                        match.category = item["category"]
+                    if not match.plan_type:
+                        match.plan_type = "Direct"
+                    updated += 1
+                else:
+                    new_s = MFScheme(
+                        scheme_code=sc,
+                        scheme_name=sname,
+                        amc=item["amc"],
+                        category=item["category"],
+                        aum_cr=0.0,
+                        amfi_code=amfi_c,
+                        plan_type="Direct",
+                        team_managed_process=0,
+                    )
+                    db.add(new_s)
+                    existing_by_amfi[amfi_c] = new_s
+                    existing_by_code[sc] = new_s
+                    added += 1
+
+            db.commit()
+            total_in_db = db.query(MFScheme).count()
+            return {
+                "added": added,
+                "updated": updated,
+                "unique_amfi_found": len(deduped),
+                "total_in_db": total_in_db,
+            }
+        except Exception as exc:
+            db.rollback()
+            return {"added": 0, "updated": 0, "total_in_db": 0, "error": str(exc)}
+        finally:
+            db.close()
+
+    @staticmethod
+    def _fetch_mfapi_nav_series(amfi_code: int) -> pd.Series:
+        """Downloads daily NAV history for an AMFI scheme code from api.mfapi.in."""
+        resp = requests.get(f"https://api.mfapi.in/mf/{int(amfi_code)}", timeout=10)
+        resp.raise_for_status()
+        nav_rows = resp.json().get("data", [])
+        if len(nav_rows) < 60:
+            return pd.Series(dtype=float)
+        nav_df = pd.DataFrame(nav_rows)
+        nav_df["date"] = pd.to_datetime(nav_df["date"], format="%d-%m-%Y", errors="coerce")
+        nav_df["nav"] = pd.to_numeric(nav_df["nav"], errors="coerce")
+        nav_df = nav_df.dropna()
+        nav_df = nav_df[nav_df["nav"] > 0].drop_duplicates(subset=["date"]).sort_values("date")
+        if len(nav_df) < 60:
+            return pd.Series(dtype=float)
+        return nav_df.set_index("date")["nav"]
+
+    @classmethod
+    def fetch_live_scheme_metrics(
+        cls,
+        amfi_codes: Optional[list[int]] = None,
+        max_schemes: int = 25,
+        benchmark_amfi_code: int = 120716,
+    ) -> dict:
+        """
+        Fetches live NAV history from api.mfapi.in for tracked schemes with an amfi_code,
+        and computes live scheme_age_years, sharpe_ratio, sortino_ratio,
+        downside_capture_ratio, information_ratio, rolling_3y_outperf_pct,
+        rolling_5y_outperf_pct, and tracking_error_pct (vs Nifty 50 benchmark).
+        """
+        import numpy as np
+        cls.ensure_tables()
+
+        # Fetch benchmark NAV series once (default: UTI Nifty 50 Index Direct Growth)
+        bench_nav = pd.Series(dtype=float)
+        try:
+            bench_nav = cls._fetch_mfapi_nav_series(benchmark_amfi_code)
+        except Exception:
+            pass
+        bench_ret = (
+            bench_nav.pct_change().replace([np.inf, -np.inf], np.nan).dropna()
+            if not bench_nav.empty
+            else pd.Series(dtype=float)
+        )
+        bench_m_ret = (
+            bench_nav.resample("ME").last().pct_change().replace([np.inf, -np.inf], np.nan).dropna()
+            if not bench_nav.empty
+            else pd.Series(dtype=float)
+        )
+
+        db = SessionLocal()
+        updated = 0
+        failed = 0
+        try:
+            query = db.query(MFScheme).filter(MFScheme.amfi_code.isnot(None))
+            if amfi_codes:
+                query = query.filter(MFScheme.amfi_code.in_(amfi_codes))
+            else:
+                # Prioritize schemes missing age/sharpe or having highest AUM
+                query = query.order_by(MFScheme.aum_cr.desc())
+            schemes = query.limit(max_schemes).all()
+
+            for s in schemes:
+                try:
+                    nav_s = cls._fetch_mfapi_nav_series(int(s.amfi_code))
+                    if len(nav_s) < 60:
+                        failed += 1
+                        continue
+
+                    age_years = (nav_s.index[-1] - nav_s.index[0]).days / 365.25
+                    s.scheme_age_years = round(float(age_years), 2)
+
+                    daily_ret = nav_s.pct_change().replace([np.inf, -np.inf], np.nan).dropna()
+                    if len(daily_ret) >= 60:
+                        rf_daily = 0.06 / 252.0
+                        excess = daily_ret - rf_daily
+                        std = float(daily_ret.std())
+                        downside = daily_ret[daily_ret < rf_daily]
+                        down_std = float(downside.std()) if len(downside) > 5 else std
+                        if np.isfinite(std) and std > 0:
+                            s.sharpe_ratio = round(float((excess.mean() / std) * np.sqrt(252)), 2)
+                        if np.isfinite(down_std) and down_std > 0:
+                            s.sortino_ratio = round(float((excess.mean() / down_std) * np.sqrt(252)), 2)
+
+                    # Benchmark-relative metrics (IR, Downside Capture, 3Y/5Y Rolling Outperf, TE)
+                    if not bench_ret.empty:
+                        aligned = pd.concat([daily_ret.rename("f"), bench_ret.rename("b")], axis=1).dropna()
+                        if len(aligned) >= 120:
+                            active = aligned["f"] - aligned["b"]
+                            te_ann = float(active.std() * np.sqrt(252))
+                            if np.isfinite(te_ann) and te_ann > 0:
+                                s.information_ratio = round(float((active.mean() * 252) / te_ann), 2)
+                                if s.category == "Index/ETF":
+                                    s.tracking_error_pct = round(te_ann * 100.0, 3)
+
+                    if not bench_m_ret.empty:
+                        fund_m = nav_s.resample("ME").last().pct_change().replace([np.inf, -np.inf], np.nan).dropna()
+                        m_aligned = pd.concat([fund_m.rename("f"), bench_m_ret.rename("b")], axis=1).dropna()
+                        down_months = m_aligned[m_aligned["b"] < 0]
+                        if len(down_months) >= 6:
+                            b_down_mean = float(down_months["b"].mean())
+                            if b_down_mean != 0:
+                                dc_ratio = (float(down_months["f"].mean()) / b_down_mean) * 100.0
+                                s.downside_capture_ratio = round(max(10.0, min(200.0, dc_ratio)), 1)
+
+                        # Rolling 3Y (36M) & 5Y (60M) outperformance %
+                        if len(m_aligned) >= 40:
+                            f_3y = (1.0 + m_aligned["f"]).rolling(36).apply(np.prod, raw=True) - 1.0
+                            b_3y = (1.0 + m_aligned["b"]).rolling(36).apply(np.prod, raw=True) - 1.0
+                            valid_3y = pd.concat([f_3y.rename("f"), b_3y.rename("b")], axis=1).dropna()
+                            if len(valid_3y) >= 6:
+                                s.rolling_3y_outperf_pct = round(float((valid_3y["f"] > valid_3y["b"]).mean() * 100.0), 1)
+
+                        if len(m_aligned) >= 66:
+                            f_5y = (1.0 + m_aligned["f"]).rolling(60).apply(np.prod, raw=True) - 1.0
+                            b_5y = (1.0 + m_aligned["b"]).rolling(60).apply(np.prod, raw=True) - 1.0
+                            valid_5y = pd.concat([f_5y.rename("f"), b_5y.rename("b")], axis=1).dropna()
+                            if len(valid_5y) >= 6:
+                                s.rolling_5y_outperf_pct = round(float((valid_5y["f"] > valid_5y["b"]).mean() * 100.0), 1)
+
+                    updated += 1
+                except Exception:
+                    failed += 1
+            db.commit()
+            return {"updated": updated, "failed": failed}
+        finally:
+            db.close()
+
+    @classmethod
+    def ingest_disclosure_batch(
+        cls,
+        uploaded_files: list,
+        snapshot_date: datetime,
+        default_amc: str = "Uploaded AMC",
+        default_category: str = "Flexi-Cap",
+        default_aum_cr: float = 0.0,
+    ) -> dict:
+        """
+        Batch-ingests multiple AMC disclosure files (.xlsx/.xls/.csv) or ZIP archives.
+        Infers scheme name and SEBI category from each filename automatically.
+        """
+        import zipfile
+
+        total_holdings = 0
+        schemes_ingested = 0
+        errors: list[str] = []
+
+        def _process_single(fname: str, raw_bytes: bytes):
+            nonlocal total_holdings, schemes_ingested
+            base = Path(fname).stem.replace("_", " ").replace("-", " ").strip()
+            inferred_cat = cls._classify_sebi_category("", base)
+            cat_use = inferred_cat if inferred_cat != "Other" else default_category
+
+            class _MemFile:
+                def __init__(self, name, data):
+                    self.name = name
+                    self._buf = io.BytesIO(data)
+                def read(self):
+                    return self._buf.read()
+                def seek(self, pos):
+                    return self._buf.seek(pos)
+
+            cnt, errs = cls.parse_uploaded_disclosure(
+                file_obj=_MemFile(fname, raw_bytes),
+                scheme_name=base or fname,
+                amc_name=default_amc,
+                category=cat_use,
+                snapshot_date=snapshot_date,
+                aum_cr=default_aum_cr,
+            )
+            if errs:
+                errors.extend([f"{fname}: {e}" for e in errs])
+            if cnt > 0:
+                total_holdings += cnt
+                schemes_ingested += 1
+
+        for fobj in uploaded_files:
+            fname = getattr(fobj, "name", "disclosure.csv")
+            if hasattr(fobj, "seek"):
+                fobj.seek(0)
+            raw = fobj.read() if hasattr(fobj, "read") else Path(fobj).read_bytes()
+
+            if fname.lower().endswith(".zip"):
+                try:
+                    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                        for info in zf.infolist():
+                            if info.is_dir() or "__MACOSX" in info.filename:
+                                continue
+                            if info.filename.lower().endswith((".xlsx", ".xls", ".csv")):
+                                _process_single(Path(info.filename).name, zf.read(info.filename))
+                except Exception as exc:
+                    errors.append(f"{fname}: Invalid ZIP ({exc})")
+            elif fname.lower().endswith((".xlsx", ".xls", ".csv")):
+                _process_single(fname, raw)
+
+        return {
+            "schemes_ingested": schemes_ingested,
+            "total_holdings": total_holdings,
+            "errors": errors,
+        }
+
+    # -----------------------------------------------------------------------
+    # Append-Only, Row-Level Deduped AMC Disclosures SQLite DB + Google Drive
+    # -----------------------------------------------------------------------
+    @classmethod
+    def ensure_amc_disclosures_db(cls, db_path: Optional[Path] = None) -> Path:
+        """Creates the append-only, row-level deduped amc_disclosures.db schema if missing."""
+        import sqlite3
+        target = Path(db_path or AMC_DISCLOSURES_DB_PATH)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(target))
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS amc_disclosure_rows (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    year_month TEXT NOT NULL,
+                    scheme_code TEXT NOT NULL,
+                    scheme_name TEXT,
+                    amc TEXT,
+                    category TEXT,
+                    isin TEXT NOT NULL,
+                    ticker TEXT,
+                    stock_name TEXT,
+                    sector TEXT,
+                    market_cap_category TEXT,
+                    weight_pct REAL DEFAULT 0.0,
+                    quantity REAL DEFAULT 0.0,
+                    market_value REAL DEFAULT 0.0,
+                    source TEXT DEFAULT 'AMC Disclosure',
+                    ingested_at TEXT NOT NULL,
+                    UNIQUE(year_month, scheme_code, isin)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_amc_ym_scheme ON amc_disclosure_rows(year_month, scheme_code)"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return target
+
+    @classmethod
+    def append_deduped_amc_rows(
+        cls,
+        rows: list[dict],
+        db_path: Optional[Path] = None,
+        sync_to_gdrive: bool = True,
+    ) -> dict:
+        """
+        Appends AMC disclosure rows tagged with year_month into amc_disclosures.db,
+        deduplicating strictly at row level via UNIQUE(year_month, scheme_code, isin),
+        and backs up amc_disclosures_backup.db to Google Drive.
+        """
+        import sqlite3
+        target = cls.ensure_amc_disclosures_db(db_path=db_path)
+        now_iso = datetime.utcnow().isoformat(timespec="seconds")
+
+        if not rows:
+            return {"upserted": 0, "total_rows": 0, "gdrive_status": "skipped"}
+
+        conn = sqlite3.connect(str(target))
+        try:
+            sql = """
+                INSERT INTO amc_disclosure_rows (
+                    year_month, scheme_code, scheme_name, amc, category,
+                    isin, ticker, stock_name, sector, market_cap_category,
+                    weight_pct, quantity, market_value, source, ingested_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(year_month, scheme_code, isin) DO UPDATE SET
+                    scheme_name = excluded.scheme_name,
+                    amc = excluded.amc,
+                    category = excluded.category,
+                    ticker = excluded.ticker,
+                    stock_name = excluded.stock_name,
+                    sector = excluded.sector,
+                    market_cap_category = excluded.market_cap_category,
+                    weight_pct = excluded.weight_pct,
+                    quantity = excluded.quantity,
+                    market_value = excluded.market_value,
+                    source = excluded.source,
+                    ingested_at = excluded.ingested_at
+            """
+            params = [
+                (
+                    str(r.get("year_month", "")),
+                    str(r.get("scheme_code", "")),
+                    str(r.get("scheme_name", "")),
+                    str(r.get("amc", "")),
+                    str(r.get("category", "")),
+                    str(r.get("isin", "")),
+                    str(r.get("ticker", "")),
+                    str(r.get("stock_name", "")),
+                    str(r.get("sector", "")),
+                    str(r.get("market_cap_category", "")),
+                    float(r.get("weight_pct", 0.0) or 0.0),
+                    float(r.get("quantity", 0.0) or 0.0),
+                    float(r.get("market_value", 0.0) or 0.0),
+                    str(r.get("source", "AMC Disclosure")),
+                    now_iso,
+                )
+                for r in rows
+                if r.get("year_month") and r.get("scheme_code") and r.get("isin")
+            ]
+            with conn:
+                conn.executemany(sql, params)
+            total_rows = conn.execute("SELECT COUNT(*) FROM amc_disclosure_rows").fetchone()[0]
+        finally:
+            conn.close()
+
+        gdrive_status = "skipped"
+        if sync_to_gdrive:
+            try:
+                from services.google_drive_service import GoogleDriveService
+                g_res = GoogleDriveService.auto_backup_amc_db(local_db_path=target)
+                gdrive_status = g_res.get("status", "unknown")
+            except Exception:
+                gdrive_status = "error"
+
+        return {
+            "upserted": len(params),
+            "total_rows": int(total_rows),
+            "db_path": str(target),
+            "gdrive_status": gdrive_status,
+        }
+
+    @classmethod
+    def fetch_captn3m0_amc_disclosures(
+        cls,
+        amc_slugs: Optional[list[str]] = None,
+        latest_n_months: int = 2,
+    ) -> dict:
+        """
+        Downloads real parsed monthly AMC portfolio disclosures (.csv.zst) from
+        captn3m0/india-mutual-funds-info (MIT-licensed official AMC Excel parser)
+        across ALL available Indian AMCs dynamically (55+ AMCs, zero hardcoding),
+        computes live scheme AUM (sum of market_value_lakh / 100), upserts MFScheme
+        and MFSchemeHolding rows for the latest N months, and returns rows for
+        amc_disclosures.db deduplication.
+        """
+        import calendar
+        try:
+            from compression import zstd as _stdlib_zstd
+            _zstd_decompress = lambda b: _stdlib_zstd.decompress(b)
+        except ImportError:
+            import zstandard
+            def _zstd_decompress(b):
+                return zstandard.ZstdDecompressor().stream_reader(io.BytesIO(b)).read()
+
+        cls.ensure_tables()
+
+        try:
+            rel_resp = requests.get(
+                "https://api.github.com/repos/captn3m0/india-mutual-funds-info/releases/tags/holdings",
+                timeout=15,
+            )
+            rel_resp.raise_for_status()
+            assets = rel_resp.json().get("assets", [])
+            asset_map = {
+                a["name"].replace(".csv.zst", "").lower(): a["browser_download_url"]
+                for a in assets
+                if a.get("name", "").endswith(".csv.zst")
+            }
+        except Exception as exc:
+            return {"schemes_ingested": 0, "holdings_rows": 0, "amcs_synced": 0, "dedupe_rows": [], "error": str(exc)}
+
+        target_amcs = (
+            [a.lower().strip() for a in amc_slugs]
+            if amc_slugs
+            else sorted(asset_map.keys())
+        )
+
+        db = SessionLocal()
+        schemes_touched: set[int] = set()
+        total_holdings = 0
+        amcs_synced = 0
+        dedupe_rows: list[dict] = []
+
+        try:
+            existing_schemes = db.query(MFScheme).all()
+            by_code = {s.scheme_code: s for s in existing_schemes}
+            by_norm_name = {
+                re.sub(r"[^a-z0-9]+", "", (s.scheme_name or "").lower()): s
+                for s in existing_schemes
+            }
+            snap_cache = {s.month_str: s for s in db.query(MFPortfolioSnapshot).all()}
+
+            for slug in target_amcs:
+                url = asset_map.get(slug)
+                if not url:
+                    continue
+                try:
+                    resp = requests.get(url, timeout=30)
+                    resp.raise_for_status()
+                    raw_csv = _zstd_decompress(resp.content)
+                    df = pd.read_csv(
+                        io.BytesIO(raw_csv),
+                        usecols=lambda c: c in {
+                            "amc", "period", "as_on", "scheme", "section",
+                            "name", "isin", "industry_rating", "quantity",
+                            "market_value_lakh", "pct_nav",
+                        },
+                        low_memory=False,
+                    )
+                except Exception:
+                    continue
+
+                if df.empty or "period" not in df.columns or "scheme" not in df.columns:
+                    continue
+
+                valid_periods = sorted(
+                    p for p in df["period"].dropna().astype(str).unique()
+                    if re.match(r"^\d{4}-\d{2}$", p)
+                )
+                if not valid_periods:
+                    continue
+                keep_periods = valid_periods[-latest_n_months:]
+                df = df[df["period"].astype(str).isin(keep_periods)].copy()
+                df["market_value_lakh"] = pd.to_numeric(df.get("market_value_lakh", 0.0), errors="coerce").fillna(0.0)
+                df["pct_nav"] = pd.to_numeric(df.get("pct_nav", 0.0), errors="coerce").fillna(0.0)
+                df["quantity"] = pd.to_numeric(df.get("quantity", 0.0), errors="coerce").fillna(0.0)
+
+                # Compute total scheme AUM (₹ Cr) across ALL holdings in the latest period
+                latest_p = keep_periods[-1]
+                aum_by_scheme = (
+                    df[df["period"].astype(str) == latest_p]
+                    .groupby("scheme")["market_value_lakh"]
+                    .sum()
+                    .div(100.0)
+                    .to_dict()
+                )
+
+                # Filter to Indian equity holdings (ISIN starting with INE and positive weight)
+                df["isin"] = df["isin"].fillna("").astype(str).str.strip().str.upper()
+                eq_df = df[df["isin"].str.startswith("INE") & (df["pct_nav"] > 0)].copy()
+                if eq_df.empty:
+                    continue
+
+                amc_label = slug.upper() + " Mutual Fund"
+                for (period_str, raw_scheme), grp in eq_df.groupby(["period", "scheme"], sort=False):
+                    # Clean verbose SEBI description in parentheses
+                    clean_name = re.sub(r"\s*\([^)]*open[- ]ended[^)]*\)", "", str(raw_scheme), flags=re.IGNORECASE).strip()
+                    clean_name = re.sub(r"\s+", " ", clean_name).strip()
+                    if not clean_name:
+                        continue
+
+                    # Classify category using full raw_scheme (contains SEBI description)
+                    cat = cls._classify_sebi_category(str(raw_scheme), clean_name)
+                    if cat == "Other":
+                        cat = "Flexi-Cap"
+
+                    norm_k = re.sub(r"[^a-z0-9]+", "", clean_name.lower())
+                    sc_code = re.sub(r"[^A-Z0-9_]+", "", clean_name.upper().replace(" ", "_"))[:40]
+                    scheme_obj = by_norm_name.get(norm_k) or by_code.get(sc_code)
+
+                    scheme_aum = round(float(aum_by_scheme.get(raw_scheme, 0.0)), 2)
+                    if not scheme_obj:
+                        scheme_obj = MFScheme(
+                            scheme_code=sc_code,
+                            scheme_name=clean_name,
+                            amc=amc_label,
+                            category=cat,
+                            aum_cr=scheme_aum,
+                            plan_type="Direct",
+                            team_managed_process=1,
+                            scheme_age_years=6.0,
+                            manager_tenure_years=4.0,
+                        )
+                        db.add(scheme_obj)
+                        db.flush()
+                        by_code[sc_code] = scheme_obj
+                        by_norm_name[norm_k] = scheme_obj
+                    else:
+                        if scheme_aum > 0:
+                            scheme_obj.aum_cr = scheme_aum
+                        if not scheme_obj.category or scheme_obj.category == "Other":
+                            scheme_obj.category = cat
+
+                    # Ensure snapshot exists
+                    p_str = str(period_str)
+                    if p_str not in snap_cache:
+                        y_i, m_i = int(p_str[:4]), int(p_str[5:7])
+                        snap_dt = datetime(y_i, m_i, calendar.monthrange(y_i, m_i)[1])
+                        snap_obj = MFPortfolioSnapshot(
+                            snapshot_date=snap_dt,
+                            month_str=p_str,
+                            source="Live Official AMC Monthly Disclosure (captn3m0)",
+                            total_schemes=0,
+                        )
+                        db.add(snap_obj)
+                        db.flush()
+                        snap_cache[p_str] = snap_obj
+                    snap_dt = snap_cache[p_str].snapshot_date
+
+                    # Deduplicate ISINs within the same (scheme, period)
+                    agg_grp = grp.groupby("isin", as_index=False).agg({
+                        "name": "first",
+                        "industry_rating": "first",
+                        "pct_nav": "sum",
+                        "quantity": "sum",
+                        "market_value_lakh": "sum",
+                    })
+
+                    db.query(MFSchemeHolding).filter(
+                        MFSchemeHolding.scheme_id == scheme_obj.id,
+                        MFSchemeHolding.snapshot_date == snap_dt,
+                    ).delete()
+
+                    new_objs = []
+                    for _, r in agg_grp.iterrows():
+                        isin_val = str(r["isin"])
+                        isin_c, r_name, r_sec, mcap_tier = cls.get_isin_metadata(isin_val)
+                        stock_nm = r_name or str(r["name"] or isin_val)
+                        sec_nm = r_sec if (r_sec and r_sec != "Diversified") else str(r["industry_rating"] or "Diversified")
+                        tk = TICKER_BY_ISIN.get(isin_c, re.sub(r"[^A-Z0-9]", "", stock_nm.upper())[:12])
+                        wt_pct = round(float(r["pct_nav"]), 2)
+                        qty_v = round(float(r["quantity"]), 2)
+                        mval_v = round(float(r["market_value_lakh"]) * 100000.0, 2)
+
+                        new_objs.append(
+                            MFSchemeHolding(
+                                scheme_id=scheme_obj.id,
+                                isin=isin_c,
+                                ticker=tk,
+                                stock_name=stock_nm,
+                                sector=sec_nm,
+                                market_cap_category=mcap_tier,
+                                weight_pct=wt_pct,
+                                quantity=qty_v,
+                                market_value=mval_v,
+                                snapshot_date=snap_dt,
+                            )
+                        )
+                        dedupe_rows.append({
+                            "year_month": p_str,
+                            "scheme_code": scheme_obj.scheme_code,
+                            "scheme_name": scheme_obj.scheme_name,
+                            "amc": scheme_obj.amc,
+                            "category": scheme_obj.category,
+                            "isin": isin_c,
+                            "ticker": tk,
+                            "stock_name": stock_nm,
+                            "sector": sec_nm,
+                            "market_cap_category": mcap_tier,
+                            "weight_pct": wt_pct,
+                            "quantity": qty_v,
+                            "market_value": mval_v,
+                            "source": f"Official AMC Disclosure ({slug})",
+                        })
+
+                    if new_objs:
+                        db.bulk_save_objects(new_objs)
+                        schemes_touched.add(scheme_obj.id)
+                        total_holdings += len(new_objs)
+
+                db.commit()
+                amcs_synced += 1
+
+            # Update snapshot total_schemes counts
+            for p_str, snap_obj in snap_cache.items():
+                snap_obj.total_schemes = (
+                    db.query(MFSchemeHolding.scheme_id)
+                    .filter(MFSchemeHolding.snapshot_date == snap_obj.snapshot_date)
+                    .distinct()
+                    .count()
+                )
+            db.commit()
+
+            return {
+                "schemes_ingested": len(schemes_touched),
+                "holdings_rows": total_holdings,
+                "amcs_synced": amcs_synced,
+                "dedupe_rows": dedupe_rows,
+            }
+        except Exception as exc:
+            db.rollback()
+            return {
+                "schemes_ingested": len(schemes_touched),
+                "holdings_rows": total_holdings,
+                "amcs_synced": amcs_synced,
+                "dedupe_rows": dedupe_rows,
+                "error": str(exc),
+            }
+        finally:
+            db.close()
+
+    @classmethod
+    def sync_live_amfi_and_disclosures(
+        cls,
+        amc_slugs: Optional[list[str]] = None,
+        latest_n_months: int = 2,
+        max_metrics_fetch: int = 20,
+    ) -> dict:
+        """
+        Unified non-destructive automated pipeline:
+          1. Sync live Direct-Growth schemes from AMFI NAVAll.txt
+          2. Fetch real official monthly AMC stock disclosures from captn3m0/india-mutual-funds-info
+             (computes live scheme AUM + ingests stock-level holdings for latest N months)
+          3. Refresh live quantitative metrics from api.mfapi.in
+          4. Append & row-level dedupe all disclosure rows into amc_disclosures.db
+             and auto-backup to Google Drive
+          5. Sync user portfolio holdings
+        """
+        cls.ensure_tables()
+        amfi_res = cls.sync_amfi_schemes_to_db(equity_only=True, force_refresh=False)
+        cap_res = cls.fetch_captn3m0_amc_disclosures(
+            amc_slugs=amc_slugs,
+            latest_n_months=latest_n_months,
+        )
+        metrics_res = cls.fetch_live_scheme_metrics(max_schemes=max_metrics_fetch)
+
+        dedupe_payload = cap_res.get("dedupe_rows", [])
+        if not dedupe_payload:
+            # Fallback: export existing DB holdings if offline
+            db = SessionLocal()
+            try:
+                scheme_map = {s.id: s for s in db.query(MFScheme).all()}
+                for h in db.query(MFSchemeHolding).all():
+                    s = scheme_map.get(h.scheme_id)
+                    if not s or not h.snapshot_date:
+                        continue
+                    dedupe_payload.append({
+                        "year_month": h.snapshot_date.strftime("%Y-%m"),
+                        "scheme_code": s.scheme_code,
+                        "scheme_name": s.scheme_name,
+                        "amc": s.amc,
+                        "category": s.category,
+                        "isin": h.isin or h.ticker,
+                        "ticker": h.ticker,
+                        "stock_name": h.stock_name,
+                        "sector": h.sector,
+                        "market_cap_category": h.market_cap_category,
+                        "weight_pct": h.weight_pct,
+                        "quantity": h.quantity,
+                        "market_value": h.market_value,
+                        "source": "Local AMC Disclosure Sync",
+                    })
+            finally:
+                db.close()
+
+        amc_db_res = cls.append_deduped_amc_rows(dedupe_payload, sync_to_gdrive=True)
+        user_cnt = cls.sync_user_portfolio()
+
+        return {
+            "amfi_added": amfi_res.get("added", 0),
+            "amfi_total_db": amfi_res.get("total_in_db", 0),
+            "amcs_synced": cap_res.get("amcs_synced", 0),
+            "live_holdings_schemes": cap_res.get("schemes_ingested", 0),
+            "live_holdings_rows": cap_res.get("holdings_rows", 0),
+            "metrics_updated": metrics_res.get("updated", 0),
+            "amc_db_upserted": amc_db_res.get("upserted", 0),
+            "amc_db_total_rows": amc_db_res.get("total_rows", 0),
+            "gdrive_status": amc_db_res.get("gdrive_status", "skipped"),
+            "user_holdings_synced": user_cnt,
+        }

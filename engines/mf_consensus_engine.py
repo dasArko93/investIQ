@@ -34,8 +34,129 @@ class MFConsensusEngine:
         finally:
             db.close()
 
+    @staticmethod
+    def _normalize_category_filter(category_filter) -> set[str] | None:
+        """Converts str or list[str] category filter into a set of canonical SEBI categories, or None for All."""
+        from engines.mutual_fund_funnel import normalize_sebi_category
+
+        if not category_filter:
+            return None
+        if isinstance(category_filter, str):
+            if category_filter in ("All", "All Categories"):
+                return None
+            return {normalize_sebi_category(category_filter)}
+        cats = {
+            normalize_sebi_category(c)
+            for c in category_filter
+            if c and c not in ("All", "All Categories")
+        }
+        return cats or None
+
     @classmethod
-    def get_consensus_metrics(cls, snapshot_month: str = None, category_filter: str = "All", top_n_aum: int = None) -> pd.DataFrame:
+    def get_funnel_results(
+        cls,
+        snapshot_month: str = None,
+        category_filter=None,
+        top_n: int = 10,
+        category_top_n: dict = None,
+        apply_overlap_guardrail: bool = False,
+        config: dict = None,
+    ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+        """
+        Loads MFScheme (and optionally snapshot MFSchemeHolding for Gate 4) from SQLite
+        and executes the 5-gate deterministic mutual fund screening funnel.
+        """
+        from engines.mutual_fund_funnel import normalize_sebi_category, run_screening_funnel
+
+        allowed_cats = cls._normalize_category_filter(category_filter)
+
+        db = SessionLocal()
+        try:
+            schemes = db.query(MFScheme).all()
+            if not schemes:
+                return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+            rows = []
+            for s in schemes:
+                canon_cat = normalize_sebi_category(s.category, s.scheme_name)
+                if allowed_cats is not None and canon_cat not in allowed_cats:
+                    continue
+                rows.append({
+                    "id": s.id,
+                    "scheme_code": s.scheme_code,
+                    "scheme_name": s.scheme_name,
+                    "amc_name": s.amc,
+                    "plan_type": s.plan_type or "Direct",
+                    "category": canon_cat,
+                    "team_managed_process": bool(s.team_managed_process),
+                    "scheme_age_years": s.scheme_age_years,
+                    "manager_tenure_years": s.manager_tenure_years,
+                    "aum_cr": s.aum_cr,
+                    "ter_pct": s.ter_pct,
+                    "rolling_3y_outperf_pct": s.rolling_3y_outperf_pct,
+                    "rolling_5y_outperf_pct": s.rolling_5y_outperf_pct,
+                    "downside_capture_ratio": s.downside_capture_ratio,
+                    "information_ratio": s.information_ratio,
+                    "sharpe_ratio": s.sharpe_ratio,
+                    "sortino_ratio": s.sortino_ratio,
+                    "portfolio_pe_ratio": s.portfolio_pe_ratio,
+                    "portfolio_pb_ratio": s.portfolio_pb_ratio,
+                    "top_10_stock_concentration_pct": s.top_10_stock_concentration_pct,
+                    "active_share_pct": s.active_share_pct,
+                    "liquidation_days_50pct": s.liquidation_days_50pct,
+                    "aaa_sov_allocation_pct": s.aaa_sov_allocation_pct,
+                    "modified_duration_years": s.modified_duration_years,
+                    "ytm_pct": s.ytm_pct,
+                    "tracking_error_pct": s.tracking_error_pct,
+                    "tracking_difference_pct": s.tracking_difference_pct,
+                })
+
+            schemes_df = pd.DataFrame(rows)
+            if schemes_df.empty:
+                return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+            holdings_df = None
+            if apply_overlap_guardrail:
+                if not snapshot_month:
+                    snap = db.query(MFPortfolioSnapshot).order_by(MFPortfolioSnapshot.snapshot_date.desc()).first()
+                else:
+                    snap = db.query(MFPortfolioSnapshot).filter(MFPortfolioSnapshot.month_str == snapshot_month).first()
+                if snap:
+                    id_to_code = {s.id: s.scheme_code for s in schemes}
+                    h_rows = db.query(MFSchemeHolding).filter(
+                        MFSchemeHolding.snapshot_date == snap.snapshot_date
+                    ).all()
+                    if h_rows:
+                        holdings_df = pd.DataFrame([
+                            {
+                                "scheme_code": id_to_code.get(h.scheme_id, str(h.scheme_id)),
+                                "stock_isin": h.isin or h.ticker,
+                                "weight_pct": float(h.weight_pct or 0.0),
+                            }
+                            for h in h_rows
+                            if h.scheme_id in id_to_code
+                        ])
+
+            return run_screening_funnel(
+                schemes_df=schemes_df,
+                top_n=top_n,
+                category_top_n=category_top_n,
+                holdings_df=holdings_df,
+                config=config,
+            )
+        finally:
+            db.close()
+
+    @classmethod
+    def get_consensus_metrics(
+        cls,
+        snapshot_month: str = None,
+        category_filter: str = "All",
+        top_n_aum: int = None,
+        selection_mode: str = "funnel",
+        category_top_n: dict = None,
+        apply_overlap_guardrail: bool = False,
+    ) -> pd.DataFrame:
         """
         Step 2: Consolidated Consensus Metrics Calculation.
         Calculates:
@@ -44,6 +165,8 @@ class MFConsensusEngine:
           - Conviction Weight (Mean allocation among schemes actively holding the stock)
           - 3-tier hierarchy tags (Market Cap -> Sector -> Stock)
         """
+        from engines.mutual_fund_funnel import normalize_sebi_category
+
         db = SessionLocal()
         try:
             # Determine snapshot date
@@ -60,22 +183,56 @@ class MFConsensusEngine:
                 target_date = snap.snapshot_date
                 month_label = snap.month_str
 
-            # Schemes query with optional category filter & AUM ranking
-            scheme_query = db.query(MFScheme)
-            if category_filter and category_filter not in ("All", "All Categories"):
-                if isinstance(category_filter, (list, tuple, set)):
-                    clean_cats = [c for c in category_filter if c and c not in ("All", "All Categories")]
-                    if clean_cats:
-                        scheme_query = scheme_query.filter(MFScheme.category.in_(clean_cats))
-                else:
-                    scheme_query = scheme_query.filter(MFScheme.category == category_filter)
-            
-            # Order schemes dynamically by AUM descending for cohort selection
-            scheme_query = scheme_query.order_by(MFScheme.aum_cr.desc())
-            if top_n_aum and top_n_aum > 0:
-                scheme_query = scheme_query.limit(top_n_aum)
+            # Only include schemes that actually have holdings for target_date so
+            # syncing 400+ live AMFI schemes does not dilute Confidence % or Avg Weight %
+            holding_scheme_ids_for_date = {
+                row[0]
+                for row in db.query(MFSchemeHolding.scheme_id)
+                .filter(MFSchemeHolding.snapshot_date == target_date)
+                .distinct()
+                .all()
+            }
+            if not holding_scheme_ids_for_date:
+                return pd.DataFrame()
 
-            schemes = scheme_query.all()
+            # Schemes selection: 5-gate screening funnel (default for Top N) or raw AUM ranking
+            allowed_cats = cls._normalize_category_filter(category_filter)
+            if top_n_aum and top_n_aum > 0 and selection_mode == "funnel":
+                top_n_df, _, _ = cls.get_funnel_results(
+                    snapshot_month=month_label,
+                    category_filter=category_filter,
+                    top_n=int(top_n_aum),
+                    category_top_n=category_top_n,
+                    apply_overlap_guardrail=apply_overlap_guardrail,
+                )
+                if not top_n_df.empty:
+                    top_n_df = top_n_df[top_n_df["id"].isin(holding_scheme_ids_for_date)]
+                if top_n_df.empty:
+                    return pd.DataFrame()
+                # If querying across multiple/all categories, cap overall pool to top_n_aum by composite_score
+                if allowed_cats is None or len(allowed_cats) > 1:
+                    top_n_df = top_n_df.sort_values(
+                        by=["composite_score", "aum_cr"], ascending=[False, False]
+                    ).head(int(top_n_aum))
+                selected_ids = [int(x) for x in top_n_df["id"].tolist()]
+                schemes = db.query(MFScheme).filter(MFScheme.id.in_(selected_ids)).all()
+            else:
+                all_schemes = (
+                    db.query(MFScheme)
+                    .filter(MFScheme.id.in_(holding_scheme_ids_for_date))
+                    .order_by(MFScheme.aum_cr.desc())
+                    .all()
+                )
+                if allowed_cats is not None:
+                    schemes = [
+                        s for s in all_schemes
+                        if normalize_sebi_category(s.category, s.scheme_name) in allowed_cats
+                    ]
+                else:
+                    schemes = all_schemes
+                if top_n_aum and top_n_aum > 0:
+                    schemes = schemes[:int(top_n_aum)]
+
             total_schemes = len(schemes)
             if total_schemes == 0:
                 return pd.DataFrame()
@@ -165,7 +322,15 @@ class MFConsensusEngine:
             db.close()
 
     @classmethod
-    def get_temporal_deltas(cls, t0_month: str = None, t1_month: str = None, category_filter: str = None, top_n_aum: int = None) -> pd.DataFrame:
+    def get_temporal_deltas(
+        cls,
+        t0_month: str = None,
+        t1_month: str = None,
+        top_n_aum: int = None,
+        selection_mode: str = "funnel",
+        apply_overlap_guardrail: bool = False,
+        category_filter=None,
+    ) -> pd.DataFrame:
         """
         Step 3: Delta Tracking Engine (Temporal Analysis).
         Compares selected month (T0) vs preceding month (T-1):
@@ -195,8 +360,20 @@ class MFConsensusEngine:
             else:
                 t1_month = snap_months[1]
 
-        df_t0 = cls.get_consensus_metrics(snapshot_month=t0_month, category_filter=category_filter, top_n_aum=top_n_aum)
-        df_t1 = cls.get_consensus_metrics(snapshot_month=t1_month, category_filter=category_filter, top_n_aum=top_n_aum)
+        df_t0 = cls.get_consensus_metrics(
+            snapshot_month=t0_month,
+            category_filter=category_filter,
+            top_n_aum=top_n_aum,
+            selection_mode=selection_mode,
+            apply_overlap_guardrail=apply_overlap_guardrail,
+        )
+        df_t1 = cls.get_consensus_metrics(
+            snapshot_month=t1_month,
+            category_filter=category_filter,
+            top_n_aum=top_n_aum,
+            selection_mode=selection_mode,
+            apply_overlap_guardrail=apply_overlap_guardrail,
+        )
 
         if df_t0.empty and df_t1.empty:
             return pd.DataFrame()
@@ -259,31 +436,26 @@ class MFConsensusEngine:
         merged["Sentiment_Icon"] = [c[1] for c in classifications]
         merged["Sentiment_Rank"] = [c[2] for c in classifications]
 
-        def classify_group(row):
-            dw = row["Delta_Weight"]
-            s = row["Sentiment"]
-            if dw > 0.001 or s in ("Aggressive Accumulation", "Modest Buying"):
-                return "Accumulation"
-            elif dw < -0.001 or s in ("Profit Booking / Trimming", "Complete Exit"):
-                return "Trimming"
-            else:
-                return "Holding"
-
-        merged["Sentiment_Group"] = [classify_group(r) for _, r in merged.iterrows()]
-
         out_cols = [
             "ISIN", "Ticker", "Stock Name", "Sector", "Market Cap Tier",
             "Weight_T0", "Weight_T1", "Delta_Weight",
             "Conf_T0", "Conf_T1", "Delta_Confidence", "Delta_Confidence_Pct",
             "Conviction_T0", "Conviction_T1",
             "Holding_Schemes_T0", "Holding_Schemes_T1",
-            "Sentiment", "Sentiment_Icon", "Sentiment_Rank", "Sentiment_Group",
+            "Sentiment", "Sentiment_Icon", "Sentiment_Rank",
             "T0_Month", "T1_Month"
         ]
         return merged[out_cols].sort_values(by=["Delta_Weight", "Delta_Confidence"], ascending=[False, False])
 
     @classmethod
-    def get_portfolio_gap_analysis(cls, snapshot_month: str = None, category_filter: str = None, top_n_aum: int = None) -> dict:
+    def get_portfolio_gap_analysis(
+        cls,
+        snapshot_month: str = None,
+        top_n_aum: int = None,
+        selection_mode: str = "funnel",
+        apply_overlap_guardrail: bool = False,
+        category_filter=None,
+    ) -> dict:
         """
         Step 4: Personal Portfolio Gap & Misalignment Engine.
         Matches user portfolio against MF consensus using ISIN.
@@ -314,8 +486,20 @@ class MFConsensusEngine:
         finally:
             db.close()
 
-        consensus_df = cls.get_consensus_metrics(snapshot_month=snapshot_month, category_filter=category_filter, top_n_aum=top_n_aum)
-        deltas_df = cls.get_temporal_deltas(t0_month=snapshot_month, category_filter=category_filter, top_n_aum=top_n_aum)
+        consensus_df = cls.get_consensus_metrics(
+            snapshot_month=snapshot_month,
+            category_filter=category_filter,
+            top_n_aum=top_n_aum,
+            selection_mode=selection_mode,
+            apply_overlap_guardrail=apply_overlap_guardrail,
+        )
+        deltas_df = cls.get_temporal_deltas(
+            t0_month=snapshot_month,
+            category_filter=category_filter,
+            top_n_aum=top_n_aum,
+            selection_mode=selection_mode,
+            apply_overlap_guardrail=apply_overlap_guardrail,
+        )
 
         if consensus_df.empty:
             return {
@@ -432,7 +616,13 @@ class MFConsensusEngine:
         }
 
     @classmethod
-    def get_next_best_actions(cls, snapshot_month: str = None, category_filter: str = None, top_n_aum: int = None) -> list[dict]:
+    def get_next_best_actions(
+        cls,
+        snapshot_month: str = None,
+        category_filter=None,
+        top_n_aum: int = None,
+        selection_mode: str = "funnel",
+    ) -> list[dict]:
         """
         Step 5: Next Best Action & Recommendation Framework.
         Automated business rules:
@@ -441,35 +631,15 @@ class MFConsensusEngine:
           3. Review Candidate: User Weight > 5%, Confidence < 5%
           4. Rebalance: User Sector Weight exceeds MF Sector Weight by > 15%
         """
-        gap_data = cls.get_portfolio_gap_analysis(snapshot_month=snapshot_month, category_filter=category_filter, top_n_aum=top_n_aum)
+        gap_data = cls.get_portfolio_gap_analysis(
+            snapshot_month=snapshot_month,
+            category_filter=category_filter,
+            top_n_aum=top_n_aum,
+            selection_mode=selection_mode,
+        )
         matched_df = gap_data.get("matched_df", pd.DataFrame())
         if matched_df.empty:
             return []
-
-        total_portfolio_value = matched_df["Current Value"].sum()
-        if total_portfolio_value <= 0:
-            total_portfolio_value = 1000000.0  # ₹10 Lakhs simulation base
-
-        # LTP and Quantity mappings from active user portfolio and stock master
-        db = SessionLocal()
-        ltp_map = {}
-        qty_map = {}
-        try:
-            for u in db.query(UserPortfolioHolding).all():
-                if u.ticker:
-                    tk_k = str(u.ticker).upper().strip()
-                    curr_q = float(u.holding_qty or 0.0)
-                    qty_map[tk_k] = curr_q
-                    if curr_q > 0 and u.current_value and u.current_value > 0:
-                        ltp_map[tk_k] = round(float(u.current_value) / curr_q, 2)
-
-            for sm in db.query(StockMaster).all():
-                if sm.ticker:
-                    tk_k = str(sm.ticker).upper().strip()
-                    if tk_k not in ltp_map and sm.close_price:
-                        ltp_map[tk_k] = float(sm.close_price)
-        finally:
-            db.close()
 
         actions = []
 
@@ -477,18 +647,6 @@ class MFConsensusEngine:
         for _, r in matched_df.iterrows():
             eff_conf = float(r.get("Effective_Confidence %", r.get("Confidence %", 0.0)))
             if r["User Weight %"] <= 0.05 and eff_conf >= 50.0 and r["Delta_Weight"] >= 0.0:
-                ticker_k = str(r["Ticker"]).upper().strip()
-                ltp = float(ltp_map.get(ticker_k, 1000.0))
-                if ltp <= 0:
-                    ltp = 1000.0
-                curr_q = int(round(float(qty_map.get(ticker_k, r.get("Holding Qty", 0.0) or 0.0))))
-                target_w = round(max(float(r["MF Consensus Weight %"]), float(r.get("Conviction Weight %", 0.0)) * 0.5), 2)
-                if target_w <= 0:
-                    target_w = 3.0
-                target_val = (target_w / 100.0) * total_portfolio_value
-                target_q = int(round(target_val / ltp))
-                buy_qty = max(1, target_q - curr_q) if target_q > curr_q else 1
-
                 actions.append({
                     "type": "Buy Candidate",
                     "badge": "BUY",
@@ -502,11 +660,8 @@ class MFConsensusEngine:
                         f"{eff_conf:.0f}% of peer funds hold an average {r['Conviction Weight %']:.1f}% weight "
                         f"with active accumulation ({r['Delta_Weight']:+.2f}%) over the last month."
                     ),
-                    "user_weight": round(float(r["User Weight %"]), 2),
-                    "target_weight": target_w,
-                    "buy_qty": int(buy_qty),
-                    "sell_qty": 0,
-                    "mf_weight": round(float(r["MF Consensus Weight %"]), 2),
+                    "user_weight": r["User Weight %"],
+                    "mf_weight": r["MF Consensus Weight %"],
                     "confidence": eff_conf,
                     "delta_weight": r["Delta_Weight"]
                 })
@@ -514,16 +669,6 @@ class MFConsensusEngine:
         # 2. Trim Candidates (High concentration + fund managers trimming or overweight)
         for _, r in matched_df.iterrows():
             if r["User Weight %"] > 8.0 and (r["Delta_Weight"] < -0.2 or r["Active Weight Diff"] > 5.0):
-                ticker_k = str(r["Ticker"]).upper().strip()
-                ltp = float(ltp_map.get(ticker_k, 1000.0))
-                if ltp <= 0:
-                    ltp = 1000.0
-                curr_q = int(round(float(qty_map.get(ticker_k, r.get("Holding Qty", 0.0) or 0.0))))
-                target_w = round(max(float(r["MF Consensus Weight %"]), 2.0), 2)
-                target_val = (target_w / 100.0) * total_portfolio_value
-                target_q = int(round(target_val / ltp))
-                sell_qty = max(1, curr_q - target_q) if curr_q > target_q else max(1, int(round(curr_q * 0.3)))
-
                 actions.append({
                     "type": "Trim Candidate",
                     "badge": "TRIM",
@@ -537,11 +682,8 @@ class MFConsensusEngine:
                         f"MF average {r['MF Consensus Weight %']:.1f}%. Institutions have trimmed allocation "
                         f"({r['Delta_Weight']:+.2f}%) or you are heavily overweight."
                     ),
-                    "user_weight": round(float(r["User Weight %"]), 2),
-                    "target_weight": target_w,
-                    "buy_qty": 0,
-                    "sell_qty": int(sell_qty),
-                    "mf_weight": round(float(r["MF Consensus Weight %"]), 2),
+                    "user_weight": r["User Weight %"],
+                    "mf_weight": r["MF Consensus Weight %"],
                     "confidence": r["Confidence %"],
                     "delta_weight": r["Delta_Weight"]
                 })
@@ -549,8 +691,6 @@ class MFConsensusEngine:
         # 3. Review Candidates (Unbacked speculative stocks)
         for _, r in matched_df.iterrows():
             if r["User Weight %"] > 2.0 and r["Confidence %"] < 10.0:
-                ticker_k = str(r["Ticker"]).upper().strip()
-                curr_q = int(round(float(qty_map.get(ticker_k, r.get("Holding Qty", 0.0) or 0.0))))
                 actions.append({
                     "type": "Review Candidate",
                     "badge": "REVIEW",
@@ -563,11 +703,8 @@ class MFConsensusEngine:
                         f"Evaluate fundamental thesis for {r['Stock Name']}. You hold {r['User Weight %']:.1f}%, "
                         f"but fewer than {max(r['Confidence %'], 1.0):.0f}% of institutional equity funds hold this position."
                     ),
-                    "user_weight": round(float(r["User Weight %"]), 2),
-                    "target_weight": 0.0,
-                    "buy_qty": 0,
-                    "sell_qty": int(curr_q),
-                    "mf_weight": round(float(r["MF Consensus Weight %"]), 2),
+                    "user_weight": r["User Weight %"],
+                    "mf_weight": r["MF Consensus Weight %"],
                     "confidence": r["Confidence %"],
                     "delta_weight": r["Delta_Weight"]
                 })
@@ -593,11 +730,8 @@ class MFConsensusEngine:
                         f"You are heavily overweight in {sec} ({u_sec_wt:.1f}% vs institutional average {mf_sec_wt:.1f}%). "
                         f"Consider reallocating capital into underweight institutional consensus sectors."
                     ),
-                    "user_weight": round(float(u_sec_wt), 2),
-                    "target_weight": round(float(mf_sec_wt), 2),
-                    "buy_qty": 0,
-                    "sell_qty": 0,
-                    "mf_weight": round(float(mf_sec_wt), 2),
+                    "user_weight": u_sec_wt,
+                    "mf_weight": mf_sec_wt,
                     "confidence": 100.0,
                     "delta_weight": 0.0
                 })
@@ -615,8 +749,10 @@ class MFConsensusEngine:
         rebalance_mode: str = "self_funding",
         portfolio_id: str = "PORT001",
         snapshot_month: str = None,
-        category_filter: str = None,
-        top_n_aum: int = None
+        top_n_aum: int = None,
+        selection_mode: str = "funnel",
+        apply_overlap_guardrail: bool = False,
+        category_filter=None,
     ) -> dict:
         """
         Step 6: Interactive Portfolio Rebalancing Simulator.
@@ -628,7 +764,13 @@ class MFConsensusEngine:
           - Active Variance (Tracking Error proxy) reduction
           - Actionable Capital reallocation amounts (₹ Buy / ₹ Sell)
         """
-        gap_data = cls.get_portfolio_gap_analysis(snapshot_month=snapshot_month, category_filter=category_filter, top_n_aum=top_n_aum)
+        gap_data = cls.get_portfolio_gap_analysis(
+            snapshot_month=snapshot_month,
+            category_filter=category_filter,
+            top_n_aum=top_n_aum,
+            selection_mode=selection_mode,
+            apply_overlap_guardrail=apply_overlap_guardrail,
+        )
         matched_df = gap_data.get("matched_df", pd.DataFrame())
         if matched_df.empty:
             return {}
@@ -775,10 +917,6 @@ class MFConsensusEngine:
                     added_qty = 0.0
                     stock_budget = 0.0
 
-                conf_val = float(c["row"].get("Confidence %", 0.0))
-                mf_wt_val = float(c["row"].get("MF Consensus Weight %", 0.0))
-                u_wt_val = float(c["row"].get("User Weight %", 0.0))
-
                 if curr_qty <= 0.01 and added_qty > 0.01:
                     action = "BUY NEW"
                     qty_change = added_qty
@@ -798,33 +936,20 @@ class MFConsensusEngine:
                 post_val = target_qty * ltp
                 new_weight = round((post_val / new_total_val) * 100.0, 2) if new_total_val > 0 else target_weight
 
-                if action == "BUY NEW":
-                    if conf_val >= 50.0:
-                        rationale = f"Establish position: Strong institutional consensus ({conf_val:.0f}% confidence, {new_weight:.1f}% target)"
-                    else:
-                        rationale = f"Initiate position to improve portfolio diversification ({new_weight:.1f}% target)"
-                elif action == "BUY MORE":
-                    rationale = f"Scale underweight holding: Currently {u_wt_val:.1f}% vs {new_weight:.1f}% target"
-                else:
-                    rationale = f"Maintain holding: Consensus aligned ({u_wt_val:.1f}%)"
-
                 trade_orders.append({
                     "Security": ticker,
                     "Stock Name": c["row"].get("Stock Name", ticker),
                     "Market Cap Tier": c["row"].get("Market Cap Tier", "Mid Cap"),
                     "Action": action,
-                    "Rationale": rationale,
-                    "Current Qty": int(round(curr_qty)),
-                    "Qty Change": int(round(qty_change)),
-                    "Target Qty": int(round(target_qty)),
-                    "LTP (₹)": int(round(ltp)),
-                    "Trade Amount (₹)": int(round(trade_amt)),
+                    "Current Qty": round(curr_qty, 2),
+                    "Qty Change": round(qty_change, 2),
+                    "Target Qty": round(target_qty, 2),
+                    "LTP (₹)": round(ltp, 2),
+                    "Trade Amount (₹)": trade_amt,
                     "Target Weight %": new_weight,
                     "Sector": c["row"].get("Sector", "Diversified"),
                     "User Weight %": round(float(c["row"].get("User Weight %", 0.0)), 2),
-                    "Capital Shift ₹": int(round(trade_amt)),
-                    "Confidence %": round(conf_val, 1),
-                    "MF Consensus Weight %": round(mf_wt_val, 2)
+                    "Capital Shift ₹": trade_amt
                 })
 
         else:
@@ -845,19 +970,11 @@ class MFConsensusEngine:
                 target_qty = round(target_val / ltp, 2) if ltp > 0 else 0.0
                 raw_qty_change = target_qty - curr_qty
                 
-                conf_val = float(row.get("Confidence %", 0.0))
-                mf_wt_val = float(row.get("MF Consensus Weight %", 0.0))
-                u_wt_val = float(row.get("User Weight %", 0.0))
-
                 if curr_qty <= 0.01 and target_qty > 0.01:
                     action = "BUY NEW"
                     qty_change = round(target_qty, 2)
                     target_qty = round(curr_qty + qty_change, 2)
                     trade_amt = round(-qty_change * ltp, 2)
-                    if conf_val >= 50.0:
-                        rationale = f"Establish position: Strong institutional consensus ({conf_val:.0f}% confidence, {target_weight:.1f}% target)"
-                    else:
-                        rationale = f"Initiate position to meet benchmark allocation ({target_weight:.1f}% target)"
                 elif raw_qty_change < -0.05:
                     if is_hybrid:
                         qty_change = round(raw_qty_change * 0.5, 2)
@@ -869,46 +986,31 @@ class MFConsensusEngine:
                         target_qty = round(max(0.0, curr_qty + qty_change), 2)
                         action = "TRIM" if target_qty > 0.01 else "SELL ALL"
                         trade_amt = round(abs(qty_change) * ltp, 2)
-
-                    if mf_wt_val <= 0.05:
-                        if action in ("SELL ALL", "SELL"):
-                            rationale = f"Full exit: 0% institutional consensus backing (unbacked speculative holding)"
-                        else:
-                            rationale = f"Trim non-benchmark holding ({conf_val:.0f}% MF confidence) to release capital for target buys"
-                    elif u_wt_val > 15.0:
-                        rationale = f"Trim heavy concentration ({u_wt_val:.1f}% vs {target_weight:.1f}% target) — capture LTCG exemption"
-                    else:
-                        rationale = f"Rebalance overweight position ({u_wt_val:.1f}% vs {target_weight:.1f}% target) to align with peer cohort"
                 elif raw_qty_change > 0.05 and curr_qty > 0.01:
                     action = "BUY MORE"
                     qty_change = round(raw_qty_change, 2)
                     target_qty = round(curr_qty + qty_change, 2)
                     trade_amt = round(-qty_change * ltp, 2)
-                    rationale = f"Scale underweight holding: Currently {u_wt_val:.1f}% vs {target_weight:.1f}% institutional target"
                 else:
                     action = "HOLD"
                     qty_change = 0.0
                     target_qty = curr_qty
                     trade_amt = 0.0
-                    rationale = f"Position aligned: Current weight ({u_wt_val:.1f}%) within tolerance of target ({target_weight:.1f}%)"
                 
                 trade_orders.append({
                     "Security": ticker,
                     "Stock Name": row.get("Stock Name", ticker),
                     "Market Cap Tier": row.get("Market Cap Tier", "Mid Cap"),
                     "Action": action,
-                    "Rationale": rationale,
-                    "Current Qty": int(round(curr_qty)),
-                    "Qty Change": int(round(qty_change)),
-                    "Target Qty": int(round(target_qty)),
-                    "LTP (₹)": int(round(ltp)),
-                    "Trade Amount (₹)": int(round(trade_amt)),
+                    "Current Qty": round(curr_qty, 2),
+                    "Qty Change": round(qty_change, 2),
+                    "Target Qty": round(target_qty, 2),
+                    "LTP (₹)": round(ltp, 2),
+                    "Trade Amount (₹)": trade_amt,
                     "Target Weight %": round(target_weight, 2),
                     "Sector": row.get("Sector", "Diversified"),
                     "User Weight %": round(float(row.get("User Weight %", 0.0)), 2),
-                    "Capital Shift ₹": int(round(float(row.get("Capital Shift ₹", 0.0)))),
-                    "Confidence %": round(conf_val, 1),
-                    "MF Consensus Weight %": round(mf_wt_val, 2)
+                    "Capital Shift ₹": round(float(row.get("Capital Shift ₹", 0.0)), 2)
                 })
 
         orders_df = pd.DataFrame(trade_orders)
@@ -943,17 +1045,15 @@ class MFConsensusEngine:
         active_var_after = float(np.sum((w_sim - w_mf) ** 2))
         variance_reduction_pct = round(((active_var_before - active_var_after) / max(active_var_before, 1)) * 100.0, 1)
 
-        # Capital metrics calculation (neat integers):
-        total_trim_freed = int(round(sum(
+        # Capital metrics calculation:
+        total_trim_freed = sum(
             o["Trade Amount (₹)"] for o in trade_orders if o["Action"] in ("TRIM", "SELL", "SELL ALL")
-        )))
-        total_buy_required = int(round(sum(
+        )
+        total_buy_required = sum(
             abs(o["Trade Amount (₹)"]) for o in trade_orders if o["Action"] in ("BUY", "BUY NEW", "BUY MORE")
-        )))
-        net_cash_needed = int(round(max(0.0, total_buy_required - total_trim_freed)))
-        effective_portfolio_base = int(round(total_portfolio_value + net_cash_needed))
-        min_capital_for_zero_sell = int(round(min_capital_for_zero_sell))
-        total_portfolio_value = int(round(total_portfolio_value))
+        )
+        net_cash_needed = max(0.0, round(total_buy_required - total_trim_freed, 2))
+        effective_portfolio_base = round(total_portfolio_value + net_cash_needed, 2)
 
         return {
             "simulated_df": active_universe.sort_values(by="Simulated_Weight %", ascending=False),
@@ -961,12 +1061,12 @@ class MFConsensusEngine:
             "total_portfolio_value": total_portfolio_value,
             "effective_portfolio_base": effective_portfolio_base,
             "min_capital_for_zero_sell": min_capital_for_zero_sell,
-            "total_trim_freed": total_trim_freed,
-            "total_buy_required": total_buy_required,
-            "net_cash_needed": net_cash_needed,
-            "fresh_cash_needed": net_cash_needed,
+            "total_trim_freed": round(total_trim_freed, 2),
+            "total_buy_required": round(total_buy_required, 2),
+            "net_cash_needed": round(net_cash_needed, 2),
+            "fresh_cash_needed": round(net_cash_needed, 2),
             "rebalance_mode": rebalance_mode,
-            "capital_injected": net_cash_needed,
+            "capital_injected": round(net_cash_needed, 2),
             "hhi_before": round(hhi_before, 0),
             "hhi_after": round(hhi_after, 0),
             "hhi_reduction_pct": hhi_reduction_pct,
@@ -975,8 +1075,7 @@ class MFConsensusEngine:
             "active_var_before": round(active_var_before, 0),
             "active_var_after": round(active_var_after, 0),
             "variance_reduction_pct": variance_reduction_pct,
-            "total_buy_inr": total_buy_required,
-            "total_sell_inr": total_trim_freed,
-            "category_filter": category_filter,
+            "total_buy_inr": round(total_buy_required, 2),
+            "total_sell_inr": round(total_trim_freed, 2),
             "top_n_aum": top_n_aum
         }
