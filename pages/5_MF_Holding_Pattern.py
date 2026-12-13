@@ -33,8 +33,85 @@ st.set_page_config(
 require_auth()
 render_sidebar()
 
-# Ensure database tables exist
-MFDisclosureService.ensure_tables()
+# Ensure database tables exist once per session (avoid PRAGMA/DDL on every click)
+if not st.session_state.get("mf_tables_ensured", False):
+    MFDisclosureService.ensure_tables()
+    st.session_state["mf_tables_ensured"] = True
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Cached Data Loaders (Prevents re-scanning 26,000+ DB rows on every UI click)
+# ─────────────────────────────────────────────────────────────────────────────
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_snapshots():
+    return MFConsensusEngine.get_snapshots()
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_amfi_summary():
+    return MFDisclosureService.get_amfi_scheme_summary()
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_core_datasets(snapshot_month: str, cats_key: tuple):
+    cat_filter = list(cats_key) if cats_key else "All"
+    cons_df = MFConsensusEngine.get_consensus_metrics(
+        snapshot_month=snapshot_month,
+        category_filter=cat_filter,
+    )
+    delt_df = MFConsensusEngine.get_temporal_deltas(
+        t0_month=snapshot_month,
+        category_filter=cat_filter,
+    )
+    g_data = MFConsensusEngine.get_portfolio_gap_analysis(
+        snapshot_month=snapshot_month,
+        category_filter=cat_filter,
+    )
+    actions = MFConsensusEngine.get_next_best_actions(
+        snapshot_month=snapshot_month,
+        category_filter=cat_filter,
+        gap_data=g_data,
+    )
+    return cons_df, delt_df, g_data, actions
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_simulate_rebalance(
+    alignment_intensity: float,
+    capital_to_deploy: float,
+    rebalance_mode: str,
+    snapshot_month: str,
+    top_n_aum,
+    selection_mode: str,
+    apply_overlap_guardrail: bool,
+    cats_key: tuple,
+):
+    cat_filter = list(cats_key) if cats_key else "All"
+    return MFConsensusEngine.simulate_rebalance(
+        alignment_intensity=alignment_intensity,
+        capital_to_deploy=capital_to_deploy,
+        rebalance_mode=rebalance_mode,
+        snapshot_month=snapshot_month,
+        top_n_aum=top_n_aum,
+        selection_mode=selection_mode,
+        apply_overlap_guardrail=apply_overlap_guardrail,
+        category_filter=cat_filter,
+    )
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_funnel_results(
+    snapshot_month: str,
+    cats_key: tuple,
+    top_n: int,
+    apply_overlap_guardrail: bool,
+):
+    cat_filter = list(cats_key) if cats_key else "All"
+    return MFConsensusEngine.get_funnel_results(
+        snapshot_month=snapshot_month,
+        category_filter=cat_filter,
+        top_n=top_n,
+        apply_overlap_guardrail=apply_overlap_guardrail,
+    )
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Custom CSS Styling (Consistent with InvestIQ Glassmorphic Theme)
@@ -301,6 +378,7 @@ with ingest_col1:
                      help="Non-destructive sync: pulls live AMFI schemes, automated monthly holdings, live MFAPI metrics, dedupes into amc_disclosures.db, and backs up to Google Drive"):
             with st.spinner("📡 Syncing live AMFI schemes, disclosures, MFAPI metrics & Google Drive backup..."):
                 res = MFDisclosureService.sync_live_amfi_and_disclosures()
+                st.cache_data.clear()
                 st.success(
                     f"✅ Synced **+{res['amfi_added']} new AMFI schemes** (Total DB: **{res['amfi_total_db']}**) | "
                     f"Live holdings: **{res['live_holdings_schemes']} schemes** | "
@@ -315,6 +393,7 @@ with ingest_col1:
                      help="Synchronize user holdings from Holdings page with ISIN mappings for gap analysis"):
             with st.spinner("Mapping user portfolio holdings to standard ISIN codes..."):
                 count = MFDisclosureService.sync_user_portfolio()
+                st.cache_data.clear()
                 st.success(f"✅ Synced {count} user holdings for gap analysis!")
                 st.rerun()
 
@@ -325,7 +404,8 @@ with ingest_col1:
                 cache_path = __import__('pathlib').Path(__file__).resolve().parent.parent / "data" / "amfi_scheme_master.json"
                 if cache_path.exists():
                     cache_path.unlink()
-                summary = MFDisclosureService.get_amfi_scheme_summary()
+                st.cache_data.clear()
+                summary = _cached_amfi_summary()
                 st.success(
                     f"✅ AMFI Scheme Master refreshed: **{summary.get('total', 0):,} total rows**, "
                     f"**{summary.get('equity_count', 0):,} equity-oriented rows** across all Indian AMCs"
@@ -333,11 +413,12 @@ with ingest_col1:
                 st.rerun()
 
 with ingest_col2:
-    available_snaps = MFConsensusEngine.get_snapshots()
+    available_snaps = _cached_snapshots()
     # Automatically ensure initial disclosure data exists on first launch
     if not available_snaps:
         MFDisclosureService.seed_default_disclosures(overwrite=False)
-        available_snaps = MFConsensusEngine.get_snapshots()
+        st.cache_data.clear()
+        available_snaps = _cached_snapshots()
 
     latest_3_default = [s[1] for s in MFDisclosureService.get_latest_disclosure_months(3)]
     snap_options = [s["month_str"] for s in available_snaps] if available_snaps else latest_3_default
@@ -382,7 +463,7 @@ with st.expander("📊 AMFI Scheme Universe Browser (Live — All Indian MF Sche
         "across all Indian AMCs."
     )
     with st.spinner("Loading AMFI scheme master..."):
-        amfi_summary = MFDisclosureService.get_amfi_scheme_summary()
+        amfi_summary = _cached_amfi_summary()
 
     if amfi_summary.get("total", 0) > 0:
         sm_c1, sm_c2, sm_c3, sm_c4 = st.columns(4)
@@ -409,23 +490,12 @@ if not available_snaps:
     st.rerun()
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Fetch Core Engine Datasets (Unified Global Snapshot + Category Filter)
+# Fetch Core Engine Datasets (Cached · Unified Global Snapshot + Category Filter)
 # ─────────────────────────────────────────────────────────────────────────────
-consensus_df = MFConsensusEngine.get_consensus_metrics(
-    snapshot_month=selected_snapshot,
-    category_filter=selected_category_filter,
-)
-deltas_df = MFConsensusEngine.get_temporal_deltas(
-    t0_month=selected_snapshot,
-    category_filter=selected_category_filter,
-)
-gap_data = MFConsensusEngine.get_portfolio_gap_analysis(
-    snapshot_month=selected_snapshot,
-    category_filter=selected_category_filter,
-)
-nba_actions = MFConsensusEngine.get_next_best_actions(
-    snapshot_month=selected_snapshot,
-    category_filter=selected_category_filter,
+_global_cats_key = tuple(sorted(selected_categories))
+consensus_df, deltas_df, gap_data, nba_actions = _cached_core_datasets(
+    selected_snapshot,
+    _global_cats_key,
 )
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1052,14 +1122,16 @@ with tab_sim:
         st.caption(f"Modeling **{alignment_pct}% convergence** towards **{sim_cat_label} ({cohort_short_name} · {'5-Gate Funnel' if selection_mode == 'funnel' else 'Raw AUM'})**.")
 
         # Probe baseline fresh capital required for Zero Selling / Pure Buy
-        probe_results = MFConsensusEngine.simulate_rebalance(
+        _sim_cats_key = tuple(sorted(sim_categories))
+        probe_results = _cached_simulate_rebalance(
             alignment_intensity=alignment_intensity,
+            capital_to_deploy=0.0,
             rebalance_mode="fresh_injection",
             snapshot_month=selected_snapshot,
             top_n_aum=selected_top_n,
             selection_mode=selection_mode,
             apply_overlap_guardrail=apply_overlap_gate,
-            category_filter=sim_cat_filter,
+            cats_key=_sim_cats_key,
         )
         rec_min_capital = probe_results.get("min_capital_for_zero_sell", 50000.0)
 
@@ -1113,23 +1185,23 @@ with tab_sim:
             )
 
     # ── Execute Rebalancing Simulation ───────────────────────────────────────
-    sim_results = MFConsensusEngine.simulate_rebalance(
+    sim_results = _cached_simulate_rebalance(
         alignment_intensity=alignment_intensity,
-        capital_to_deploy=injected_capital_input,
+        capital_to_deploy=float(injected_capital_input or 0.0),
         rebalance_mode=mode_key,
         snapshot_month=selected_snapshot,
         top_n_aum=selected_top_n,
         selection_mode=selection_mode,
         apply_overlap_guardrail=apply_overlap_gate,
-        category_filter=sim_cat_filter,
+        cats_key=_sim_cats_key,
     )
 
     # ── Top-N Screening Funnel Audit Expander ────────────────────────────────
     if selection_mode == "funnel":
         with st.expander("🔻 Inspect Top-N Mutual Fund Screening Funnel", expanded=False):
-            funnel_top_df, funnel_audit_df, funnel_rej_df = MFConsensusEngine.get_funnel_results(
+            funnel_top_df, funnel_audit_df, funnel_rej_df = _cached_funnel_results(
                 snapshot_month=selected_snapshot,
-                category_filter=sim_cat_filter,
+                cats_key=_sim_cats_key,
                 top_n=int(selected_top_n or 10),
                 apply_overlap_guardrail=apply_overlap_gate,
             )
