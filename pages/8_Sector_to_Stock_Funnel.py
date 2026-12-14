@@ -456,7 +456,81 @@ else:
         })
 
     holdings_payload = []
-    if not use_ideal and mapped_df is not None and not mapped_df.empty:
+    if use_ideal:
+        # Ideal mode: populate Layer 4 with top Stage-3 qualifying stocks per (Sector, Cap Tier)
+        cand_df = universe_funnel.get("candidates_df", pd.DataFrame())
+        rev_tier_map = {v: k for k, v in tier_display_map.items()}
+        for sec_item in sectors_payload:
+            sec_name = sec_item["name"]
+            sec_low = sec_name.lower()
+            for t_item in sec_item["tiers"]:
+                t_disp = t_item["tier"]
+                t_wt = float(t_item["weight"])
+                raw_tier = rev_tier_map.get(t_disp, "Large Cap")
+                if t_wt <= 0.05:
+                    continue
+
+                # Direct ETF / Hedge blueprint nodes
+                if "nifty bees" in sec_low or "nifty 50" in sec_low:
+                    holdings_payload.append({
+                        "ticker": "NIFTYBEES",
+                        "name": "Nippon India ETF Nifty 50 BeES",
+                        "short_name": "NIFTYBEES (Index ETF)",
+                        "sector": sec_name,
+                        "tier": t_disp,
+                        "weight": round(t_wt, 2),
+                        "value_rs": 0.0,
+                    })
+                    continue
+                if "gold" in sec_low or raw_tier == "Hedge":
+                    holdings_payload.append({
+                        "ticker": "GOLDBEES",
+                        "name": "Nippon India ETF Gold BeES",
+                        "short_name": "GOLDBEES (Gold Hedge)",
+                        "sector": sec_name,
+                        "tier": t_disp,
+                        "weight": round(t_wt, 2),
+                        "value_rs": 0.0,
+                    })
+                    continue
+
+                picks = []
+                if cand_df is not None and not cand_df.empty:
+                    sub = cand_df[
+                        (cand_df["Benchmark Category"] == sec_name)
+                        & (cand_df["Cap Tier"] == raw_tier)
+                    ].head(3)
+                    for _, cr in sub.iterrows():
+                        tk = str(cr.get("Ticker", "")).strip()
+                        nm = str(cr.get("Name", tk) or tk).strip()
+                        if tk:
+                            picks.append((tk, nm))
+
+                # Fallback to currently owned stocks in that (Sector, Cap Tier)
+                if not picks and mapped_df is not None and not mapped_df.empty:
+                    sub_m = mapped_df[
+                        (mapped_df["Benchmark Category"] == sec_name)
+                        & (mapped_df["Cap Tier"] == raw_tier)
+                    ].sort_values("Portfolio Weight %", ascending=False).head(3)
+                    for _, mr in sub_m.iterrows():
+                        tk = str(mr.get("Security", "")).strip()
+                        if tk:
+                            picks.append((tk, tk))
+
+                if picks:
+                    per_wt = round(t_wt / len(picks), 2)
+                    for tk, nm in picks:
+                        short_nm = (nm[:24] + "…") if len(nm) > 25 else nm
+                        holdings_payload.append({
+                            "ticker": tk,
+                            "name": nm,
+                            "short_name": f"{tk} · {short_nm}" if tk.upper() not in short_nm.upper() else short_nm,
+                            "sector": sec_name,
+                            "tier": t_disp,
+                            "weight": per_wt,
+                            "value_rs": 0.0,
+                        })
+    elif mapped_df is not None and not mapped_df.empty:
         name_lookup: dict[str, str] = {}
         if merged is not None and not merged.empty and "Name" in merged.columns:
             for _, mr in merged.iterrows():
@@ -487,12 +561,8 @@ else:
                 "value_rs": round(float(hr.get("Current Value (₹)", 0.0)), 0),
             })
 
-    sankey_title = (
-        f"Capital Flow: Total Portfolio → Sectors → Market Cap Tiers ({sankey_mode})"
-        if use_ideal
-        else f"Capital Flow: Total Portfolio → Sectors → Market Cap Tiers → Companies ({sankey_mode})"
-    )
-    plot_height = 460 if use_ideal else max(560, 29 * len(holdings_payload))
+    sankey_title = f"Capital Flow: Total Portfolio → Sectors → Market Cap Tiers → Companies ({sankey_mode})"
+    plot_height = max(560, 29 * len(holdings_payload)) if holdings_payload else 460
     sankey_data_json = json.dumps({
         "use_ideal": use_ideal,
         "title": sankey_title,
@@ -631,7 +701,7 @@ else:
             if (!isSecCollapsed && hasChildren) {{
               sec.tiers.forEach(t => {{
                 const [tNodeCol, tLinkCol] = TIER_COLORS[t.tier] || ["#475569", "rgba(71,85,105,0.28)"];
-                const tierHasCompanies = !DATA.use_ideal && DATA.holdings.some(
+                const tierHasCompanies = DATA.holdings && DATA.holdings.some(
                   h => h.tier === t.tier && !collapsedSectors.has(h.sector)
                 );
                 const isTierCollapsed = collapsedTiers.has(t.tier);
@@ -647,8 +717,8 @@ else:
             }}
           }});
 
-          // Layer 3 -> Layer 4 (Companies in Current Portfolio mode)
-          if (!DATA.use_ideal && DATA.holdings && DATA.holdings.length > 0) {{
+          // Layer 3 -> Layer 4 (Individual Companies / ETFs in both Ideal & Current modes)
+          if (DATA.holdings && DATA.holdings.length > 0) {{
             DATA.holdings.forEach(h => {{
               if (collapsedSectors.has(h.sector)) return;
               if (collapsedTiers.has(h.tier)) return;
@@ -732,7 +802,7 @@ else:
               collapsedSectors.add(secName);
             }}
             buildAndRender();
-          }} else if (nodeKey.startsWith("TIER::") && !DATA.use_ideal) {{
+          }} else if (nodeKey.startsWith("TIER::")) {{
             const tierName = nodeKey.slice(6);
             if (collapsedTiers.has(tierName)) {{
               collapsedTiers.delete(tierName);
