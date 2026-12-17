@@ -82,9 +82,9 @@ class PriceHistoryService:
             max_db_date = max([r.date for r in records])
             today = datetime.utcnow()
             
-            # If the latest date is older than today by at least 1 day, fetch incremental data
-            if (today - max_db_date).days >= 1:
-                start_date = max_db_date + timedelta(days=1)
+            # If at least one full calendar day has passed since max_db_date, fetch incremental data
+            start_date = max_db_date + timedelta(days=1)
+            if start_date.date() < today.date():
                 yahoo_ticker = f"{ticker}.NS" if auto_map_nse else ticker
                 try:
                     df_new = yf.download(yahoo_ticker, start=start_date, end=today, progress=False)
