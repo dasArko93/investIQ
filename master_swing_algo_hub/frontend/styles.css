@@ -1,0 +1,92 @@
+/* Minimalist Dark-Slate Theme for Master Swing Algo Hub */
+:root {
+  --bg-body: #020617;
+  --bg-card: #0f172a;
+  --bg-elevated: #1e293b;
+  --border-subtle: rgba(51, 65, 85, 0.7);
+  --accent: #14b8a6;
+}
+
+body {
+  font-variant-numeric: tabular-nums;
+  background-color: var(--bg-body);
+  color: #f1f5f9;
+}
+
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #334155; border-radius: 9999px; }
+::-webkit-scrollbar-thumb:hover { background: #475569; }
+
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  background: #1e293b;
+  height: 5px;
+  border-radius: 9999px;
+  outline: none;
+}
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #14b8a6;
+  border: 2px solid #0f172a;
+  cursor: pointer;
+}
+input[type="range"]::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #14b8a6;
+  border: 2px solid #0f172a;
+  cursor: pointer;
+}
+
+.tab-panel, .sub-panel {
+  animation: fadeIn 0.16s ease-out;
+}
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+#toast {
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+
+/* Minimal toggle switch */
+.switch-track {
+  width: 34px;
+  height: 18px;
+  border-radius: 9999px;
+  position: relative;
+  transition: background-color 0.2s;
+}
+.switch-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  transition: transform 0.2s;
+}
+input:checked + .switch-track { background-color: #14b8a6; }
+input:checked + .switch-track .switch-thumb { transform: translateX(16px); }
+
+/* Clean accordion arrow */
+details > summary { list-style: none; }
+details > summary::-webkit-details-marker { display: none; }
+details[open] .chev { transform: rotate(180deg); }
+.chev { transition: transform 0.2s ease; }
+
+.spin {
+  animation: spin 0.9s linear infinite;
+}
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
