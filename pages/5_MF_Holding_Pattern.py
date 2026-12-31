@@ -16,6 +16,7 @@ import streamlit as st
 from utils.page_utils import merged_holdings, render_sidebar, require_auth
 from services.mf_disclosure_service import MFDisclosureService
 from engines.mf_consensus_engine import MFConsensusEngine
+from engines.mf_overlap_engine import MFOverlapEngine
 from engines.mutual_fund_funnel import (
     SEBI_CATEGORY_DESCRIPTIONS,
     get_category_description,
@@ -111,6 +112,19 @@ def _cached_funnel_results(
         category_filter=cat_filter,
         top_n=top_n,
         apply_overlap_guardrail=apply_overlap_guardrail,
+    )
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_disclosed_schemes(snapshot_month: str):
+    return MFOverlapEngine.get_schemes_with_holdings(snapshot_month=snapshot_month)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_overlap_analysis(scheme_ids_key: tuple, snapshot_month: str):
+    return MFOverlapEngine.analyze_scheme_overlap(
+        scheme_ids=list(scheme_ids_key),
+        snapshot_month=snapshot_month,
     )
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -353,6 +367,14 @@ Inspect the visual tapered funnel inside <em>🔻 Inspect Top-N Mutual Fund Scre
 </div>
 </div>
 
+<div class="guide-step">
+<div class="guide-badge">7</div>
+<div>
+<strong>Tab 5 — 🔀 Scheme Overlap Analyzer:</strong><br/>
+Compare any 2 or more mutual fund schemes (e.g., X, Y, Z) either by <strong>manual multi-select</strong> or by <strong>uploading a scheme list file</strong> (<code>.csv</code>, <code>.xlsx</code>, <code>.txt</code> — ignores line 1 header, reads row 2 onwards) to inspect pairwise weight overlap %, common holdings across all/partial schemes, unique stock contributions, and sector-level overlap.
+</div>
+</div>
+
 </div>"""
 
     if hasattr(st, "html"):
@@ -526,13 +548,14 @@ for col, (val, lbl, sub) in zip([k1, k2, k3, k4, k5], kpi_strip):
 st.write("")
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 4 STREAMLINED INTERACTIVE TABS
+# 5 STREAMLINED INTERACTIVE TABS
 # ─────────────────────────────────────────────────────────────────────────────
-tab_consensus, tab_delta, tab_gap_action, tab_sim = st.tabs([
+tab_consensus, tab_delta, tab_gap_action, tab_sim, tab_overlap = st.tabs([
     "🏛️ Institutional Consensus",
     "⏱️ Monthly Fund Flow (MoM)",
     "🎯 Portfolio Gap & Action Plan",
     "🎛️ Rebalancing Simulator",
+    "🔀 Scheme Overlap Analyzer",
 ])
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1526,3 +1549,413 @@ with tab_sim:
             )
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# TAB 5: Mutual Fund Scheme Overlap Analyzer (2..N Schemes · Manual or Upload)
+# ─────────────────────────────────────────────────────────────────────────────
+with tab_overlap:
+    st.markdown('<div class="section-hdr">🔀 Mutual Fund Scheme Overlap Analyzer</div>', unsafe_allow_html=True)
+    st.caption(
+        "Compare 2 or more mutual fund schemes (e.g., X, Y, Z) to inspect exact stock-level overlap, "
+        "pairwise portfolio weight overlap %, common vs. unique holdings, and sector duplication."
+    )
+
+    all_disclosed_df = _cached_disclosed_schemes(selected_snapshot)
+
+    if all_disclosed_df.empty:
+        st.warning("No mutual fund schemes with disclosed holdings found for this snapshot. Click 'Sync Live AMFI & Disclosures' above.")
+    else:
+        id_to_label = dict(zip(all_disclosed_df["id"].tolist(), all_disclosed_df["display_label"].tolist()))
+        all_scheme_ids = all_disclosed_df["id"].tolist()
+
+        # ── Scheme Selector: Manual Multi-Select OR File Upload ──────────────
+        input_mode = st.radio(
+            "Choose Scheme Selection Method",
+            options=["🔍 Select Schemes Manually", "📤 Upload Scheme List File"],
+            horizontal=True,
+            key="overlap_input_mode",
+        )
+
+        selected_overlap_ids: list[int] = []
+
+        if input_mode == "🔍 Select Schemes Manually":
+            ov_f1, ov_f2 = st.columns(2)
+            with ov_f1:
+                ov_cat_options = sorted(all_disclosed_df["category"].dropna().unique().tolist())
+                ov_cat_filter = st.multiselect(
+                    "Filter Dropdown by Category (Optional)",
+                    options=ov_cat_options,
+                    default=[],
+                    placeholder="All Categories (recommended for cross-category comparison)",
+                    key="overlap_cat_filter",
+                )
+            with ov_f2:
+                ov_amc_options = sorted(all_disclosed_df["amc"].dropna().unique().tolist())
+                ov_amc_filter = st.multiselect(
+                    "Filter Dropdown by AMC (Optional)",
+                    options=ov_amc_options,
+                    default=[],
+                    placeholder="All AMCs",
+                    key="overlap_amc_filter",
+                )
+
+            filtered_pool = all_disclosed_df.copy()
+            if ov_cat_filter:
+                filtered_pool = filtered_pool[filtered_pool["category"].isin(ov_cat_filter)]
+            if ov_amc_filter:
+                filtered_pool = filtered_pool[filtered_pool["amc"].isin(ov_amc_filter)]
+
+            # Keep any already-selected schemes in options so filtering doesn't wipe selections
+            prev_manual = st.session_state.get("overlap_manual_scheme_ids", [])
+            pool_ids = filtered_pool["id"].tolist()
+            option_ids = list(dict.fromkeys([sid for sid in prev_manual if sid in id_to_label] + pool_ids))
+
+            selected_overlap_ids = st.multiselect(
+                "Select 2 or More Mutual Fund Schemes to Compare (X, Y, Z…)",
+                options=option_ids,
+                format_func=lambda sid: id_to_label.get(sid, str(sid)),
+                placeholder="Type scheme name (e.g. Parag Parikh, HDFC Top 100, Nippon Small Cap...)",
+                key="overlap_manual_scheme_ids",
+            )
+        else:
+            up_col1, up_col2 = st.columns([2.6, 1.4])
+            with up_col1:
+                uploaded_scheme_file = st.file_uploader(
+                    "Upload Scheme List (.csv, .xlsx, .xls, or .txt)",
+                    type=["csv", "xlsx", "xls", "txt"],
+                    key="overlap_scheme_list_uploader",
+                    help="Line 1 is ignored as header; scheme names are read from row 2 onwards.",
+                )
+                st.caption("ℹ️ **Format rule:** Line 1 is automatically ignored (header row), and scheme names are read from **row 2 onwards**.")
+            with up_col2:
+                sample_names = all_disclosed_df["scheme_name"].head(3).tolist()
+                sample_csv = "Scheme Name\n" + "\n".join(sample_names) + "\n"
+                st.write("")
+                st.download_button(
+                    label="📥 Download Sample CSV Template",
+                    data=sample_csv,
+                    file_name="sample_mf_schemes.csv",
+                    mime="text/csv",
+                    width="stretch",
+                )
+
+            if uploaded_scheme_file is not None:
+                file_bytes = uploaded_scheme_file.getvalue()
+                match_res = MFOverlapEngine.match_uploaded_schemes(
+                    file_bytes=file_bytes,
+                    filename=uploaded_scheme_file.name,
+                    available_schemes_df=all_disclosed_df,
+                )
+                raw_cnt = len(match_res["raw_names"])
+                matched_ids = match_res["matched_ids"]
+                unmatched_list = match_res["unmatched_names"]
+
+                if raw_cnt == 0:
+                    st.warning("No scheme names found from row 2 onwards in the uploaded file. Please check the file format.")
+                else:
+                    mc1, mc2, mc3 = st.columns(3)
+                    mc1.metric("Rows Read (Row 2+)", f"{raw_cnt}")
+                    mc2.metric("Matched Schemes", f"{len(matched_ids)}")
+                    mc3.metric("Unmatched", f"{len(unmatched_list)}")
+
+                    with st.expander("📋 Uploaded Scheme Match Audit", expanded=bool(unmatched_list)):
+                        st.dataframe(
+                            match_res["audit_df"],
+                            width="stretch",
+                            hide_index=True,
+                            column_config={
+                                "Match Score %": st.column_config.ProgressColumn(
+                                    "Match Score %", format="%.1f%%", min_value=0, max_value=100
+                                ),
+                            },
+                        )
+
+                    # Sync uploaded matches into fine-tune selector when file changes
+                    file_sig = f"{uploaded_scheme_file.name}:{len(file_bytes)}:{selected_snapshot}"
+                    if st.session_state.get("overlap_last_upload_sig") != file_sig:
+                        st.session_state["overlap_last_upload_sig"] = file_sig
+                        st.session_state["overlap_uploaded_finetune_ids"] = matched_ids
+
+                    selected_overlap_ids = st.multiselect(
+                        "Matched Schemes (Fine-Tune Selection if Needed)",
+                        options=all_scheme_ids,
+                        format_func=lambda sid: id_to_label.get(sid, str(sid)),
+                        key="overlap_uploaded_finetune_ids",
+                    )
+
+        # ── Run & Render Overlap Analysis ────────────────────────────────────
+        if len(selected_overlap_ids) < 2:
+            st.info("👆 Select or upload **at least 2 mutual fund schemes** above to calculate stock & sector overlap.")
+        else:
+            ov_res = _cached_overlap_analysis(tuple(selected_overlap_ids), selected_snapshot)
+            if not ov_res:
+                st.warning("Could not compute overlap for the selected schemes on this snapshot.")
+            else:
+                summ = ov_res["summary"]
+                scheme_wt_cols = ov_res["scheme_weight_cols"]
+                pairwise_long_df = ov_res["pairwise_long_df"]
+                pairwise_summary_df = ov_res["pairwise_summary_df"]
+                stocks_df = ov_res["stocks_df"]
+                sector_long_df = ov_res["sector_long_df"]
+                sector_pivot_df = ov_res["sector_pivot_df"]
+                unique_counts = ov_res["unique_counts"]
+
+                st.write("")
+                # ── Executive Overlap KPI Strip ──────────────────────────────
+                ok1, ok2, ok3, ok4, ok5 = st.columns(5)
+                ov_kpis = [
+                    (str(summ["schemes_count"]), "Schemes Compared", selected_snapshot),
+                    (f"{summ['diversification_score']:.1f}", "Diversification Score", summ["diversification_rating"]),
+                    (f"{summ['avg_pairwise_overlap_pct']:.1f}%", "Avg Pairwise Overlap", f"Max: {summ['max_pairwise_overlap_pct']:.1f}%"),
+                    (str(summ["common_all_count"]), "Common to ALL Schemes", f"{summ['common_all_weight_pct']:.1f}% min wt · ≥2: {summ['shared_any_count']}"),
+                    (str(summ["total_unique_stocks"]), "Total Unique Stocks", "across combined union"),
+                ]
+                for col, (val, lbl, sub) in zip([ok1, ok2, ok3, ok4, ok5], ov_kpis):
+                    col.markdown(
+                        f'<div class="kpi-card"><div class="kpi-val">{val}</div><div class="kpi-lbl">{lbl}</div><div class="kpi-sub">{sub}</div></div>',
+                        unsafe_allow_html=True,
+                    )
+
+                st.write("")
+                if summ["max_pairwise_overlap_pct"] > 30.0:
+                    st.warning(
+                        f"⚠️ **High Overlap Detected ({summ['max_pairwise_overlap_pct']:.1f}%):** "
+                        f"Highest duplicate pair is **{summ['max_overlap_pair']}**. "
+                        f"Consider swapping one of these funds for better diversification (see *🧩 MF Diversified Picks* in the sidebar)."
+                    )
+                elif summ["avg_pairwise_overlap_pct"] < 15.0:
+                    st.success(
+                        f"✅ **Well-Diversified Combination:** Average pairwise portfolio overlap is only "
+                        f"**{summ['avg_pairwise_overlap_pct']:.1f}%** across {summ['schemes_count']} schemes."
+                    )
+
+                # ── Pairwise Overlap Matrix & Summary ────────────────────────
+                st.markdown("#### 🔥 Pairwise Portfolio Overlap Matrix")
+                st.caption("Portfolio Weight Overlap % = ∑ min(Weight in Scheme A, Weight in Scheme B) across shared ISINs.")
+
+                hm_col, tbl_col = st.columns([1.25, 1.75])
+                with hm_col:
+                    if not pairwise_long_df.empty:
+                        base_hm = alt.Chart(pairwise_long_df).encode(
+                            x=alt.X("Scheme A:N", title="", axis=alt.Axis(labelAngle=-30, labelLimit=140)),
+                            y=alt.Y("Scheme B:N", title="", axis=alt.Axis(labelLimit=140)),
+                        )
+                        rects = base_hm.mark_rect(cornerRadius=4, stroke="#ffffff", strokeWidth=2).encode(
+                            color=alt.Color(
+                                "Overlap %:Q",
+                                scale=alt.Scale(
+                                    domain=[0, 15, 30, 60, 100],
+                                    range=["#dcfce7", "#fef9c3", "#fed7aa", "#fca5a5", "#ef4444"],
+                                ),
+                                legend=alt.Legend(title="Overlap %", orient="bottom"),
+                            ),
+                            tooltip=[
+                                "Scheme A:N",
+                                "Scheme B:N",
+                                alt.Tooltip("Overlap %:Q", format=".2f"),
+                            ],
+                        )
+                        text_marks = base_hm.mark_text(fontWeight="bold", fontSize=12).encode(
+                            text=alt.Text("Overlap %:Q", format=".1f"),
+                            color=alt.condition(
+                                alt.datum["Overlap %"] > 55,
+                                alt.value("#ffffff"),
+                                alt.value("#0f172a"),
+                            ),
+                        )
+                        hm_height = max(260, min(520, summ["schemes_count"] * 56 + 90))
+                        st.altair_chart((rects + text_marks).properties(height=hm_height), width="stretch")
+
+                with tbl_col:
+                    if not pairwise_summary_df.empty:
+                        st.dataframe(
+                            pairwise_summary_df[
+                                [
+                                    "Scheme A",
+                                    "Scheme B",
+                                    "Weight Overlap %",
+                                    "Shared Stocks",
+                                    "Jaccard %",
+                                    "Overlap Level",
+                                ]
+                            ],
+                            width="stretch",
+                            hide_index=True,
+                            column_config={
+                                "Weight Overlap %": st.column_config.ProgressColumn(
+                                    "Weight Overlap %", format="%.1f%%", min_value=0, max_value=100
+                                ),
+                                "Shared Stocks": st.column_config.NumberColumn("Shared Stocks", format="%d"),
+                                "Jaccard %": st.column_config.NumberColumn("Jaccard %", format="%.1f%%"),
+                            },
+                        )
+
+                # ── Overlapping Stocks Explorer ──────────────────────────────
+                st.divider()
+                st.markdown("#### 🧩 Overlapping Stocks Breakdown")
+
+                if not stocks_df.empty:
+                    ov_cnt_all = len(stocks_df[stocks_df["Overlap Tier"] == "All Schemes"])
+                    ov_cnt_shared = len(stocks_df[stocks_df["Held By Count"] >= 2])
+                    ov_cnt_unique = len(stocks_df[stocks_df["Overlap Tier"] == "Unique"])
+
+                    tier_choice = st.radio(
+                        "Filter Stocks by Overlap Tier",
+                        options=[
+                            f"Shared by ≥2 Schemes ({ov_cnt_shared})",
+                            f"Common to ALL Schemes ({ov_cnt_all})",
+                            f"Unique to 1 Scheme ({ov_cnt_unique})",
+                            f"All Union Stocks ({len(stocks_df)})",
+                        ],
+                        horizontal=True,
+                        key="overlap_stock_tier_filter",
+                    )
+
+                    sf1, sf2 = st.columns([1.4, 2.0])
+                    with sf1:
+                        ov_sec_opts = ["All Sectors"] + sorted(stocks_df["Sector"].dropna().unique().tolist())
+                        ov_sec_sel = st.selectbox("Filter by Sector", ov_sec_opts, index=0, key="overlap_sec_filter")
+                    with sf2:
+                        ov_stock_q = st.text_input(
+                            "🔍 Search Overlapping Stock or ISIN",
+                            placeholder="Type HDFCBANK, ICICI, Reliance, INE...",
+                            key="overlap_stock_search",
+                        )
+
+                    disp_stocks = stocks_df.copy()
+                    if tier_choice.startswith("Shared by ≥2"):
+                        disp_stocks = disp_stocks[disp_stocks["Held By Count"] >= 2]
+                    elif tier_choice.startswith("Common to ALL"):
+                        disp_stocks = disp_stocks[disp_stocks["Overlap Tier"] == "All Schemes"]
+                    elif tier_choice.startswith("Unique to 1"):
+                        disp_stocks = disp_stocks[disp_stocks["Overlap Tier"] == "Unique"]
+
+                    if ov_sec_sel != "All Sectors":
+                        disp_stocks = disp_stocks[disp_stocks["Sector"] == ov_sec_sel]
+                    if ov_stock_q.strip():
+                        q = ov_stock_q.strip().upper()
+                        disp_stocks = disp_stocks[
+                            disp_stocks["Ticker"].str.contains(q, case=False, na=False)
+                            | disp_stocks["Stock Name"].str.contains(q, case=False, na=False)
+                            | disp_stocks["ISIN"].str.contains(q, case=False, na=False)
+                        ]
+
+                    # Top 15 Overlapping Stocks Bar Chart
+                    top_ov_stocks = disp_stocks.head(15).copy()
+                    if not top_ov_stocks.empty:
+                        melted_ov = top_ov_stocks.melt(
+                            id_vars=["Ticker", "Stock Name", "Held By"],
+                            value_vars=scheme_wt_cols,
+                            var_name="Scheme",
+                            value_name="Weight %",
+                        )
+                        melted_ov = melted_ov[melted_ov["Weight %"] > 0]
+                        if not melted_ov.empty:
+                            sorted_ov_tickers = top_ov_stocks["Ticker"].tolist()
+                            ov_bar = (
+                                alt.Chart(melted_ov)
+                                .mark_bar(cornerRadiusTopRight=3, cornerRadiusBottomRight=3)
+                                .encode(
+                                    y=alt.Y("Ticker:N", sort=sorted_ov_tickers, title="Stock"),
+                                    x=alt.X("Weight %:Q", title="Scheme Weight (%)"),
+                                    color=alt.Color(
+                                        "Scheme:N",
+                                        legend=alt.Legend(title="Scheme", orient="bottom", columns=3),
+                                    ),
+                                    tooltip=[
+                                        "Ticker:N",
+                                        "Stock Name:N",
+                                        "Scheme:N",
+                                        "Held By:N",
+                                        alt.Tooltip("Weight %:Q", format=".2f"),
+                                    ],
+                                )
+                                .properties(
+                                    height=max(260, len(sorted_ov_tickers) * 24),
+                                    title="Top Overlapping Stocks — Weight Contribution by Scheme",
+                                )
+                            )
+                            st.altair_chart(ov_bar, width="stretch")
+
+                    table_cols = [
+                        "Ticker",
+                        "Stock Name",
+                        "Sector",
+                        "Market Cap Tier",
+                        "Held By",
+                        "Common Weight %",
+                        "Avg Weight %",
+                    ] + scheme_wt_cols
+                    col_cfg = {
+                        "Common Weight %": st.column_config.NumberColumn("Common Wt %", format="%.2f%%"),
+                        "Avg Weight %": st.column_config.NumberColumn("Avg Wt %", format="%.2f%%"),
+                    }
+                    for swc in scheme_wt_cols:
+                        col_cfg[swc] = st.column_config.NumberColumn(swc, format="%.2f%%")
+
+                    st.dataframe(
+                        disp_stocks[table_cols],
+                        width="stretch",
+                        hide_index=True,
+                        column_config=col_cfg,
+                    )
+
+                    dl_c1, _ = st.columns([1.6, 2.4])
+                    with dl_c1:
+                        st.download_button(
+                            label="📥 Download Stock Overlap Report (CSV)",
+                            data=disp_stocks[table_cols + ["ISIN"]].to_csv(index=False),
+                            file_name=f"investiq_mf_overlap_{selected_snapshot}.csv",
+                            mime="text/csv",
+                            width="stretch",
+                        )
+
+                # ── Sector Overlap & Unique Contributions ────────────────────
+                st.divider()
+                sec_ov_c1, sec_ov_c2 = st.columns([1.6, 1.0])
+                with sec_ov_c1:
+                    st.markdown("#### 🏭 Sector Allocation Comparison (Top 10 Sectors)")
+                    if not sector_pivot_df.empty and not sector_long_df.empty:
+                        top10_secs = sector_pivot_df["Sector"].head(10).tolist()
+                        sec_plot_df = sector_long_df[sector_long_df["Sector"].isin(top10_secs)]
+                        sec_ov_chart = (
+                            alt.Chart(sec_plot_df)
+                            .mark_bar(cornerRadiusTopRight=3, cornerRadiusBottomRight=3)
+                            .encode(
+                                y=alt.Y("Sector:N", sort=top10_secs, title="Sector"),
+                                yOffset="Scheme:N",
+                                x=alt.X("Weight %:Q", title="Sector Weight (%)"),
+                                color=alt.Color(
+                                    "Scheme:N",
+                                    legend=alt.Legend(title="Scheme", orient="bottom", columns=2),
+                                ),
+                                tooltip=["Sector:N", "Scheme:N", alt.Tooltip("Weight %:Q", format=".2f")],
+                            )
+                            .properties(height=360)
+                        )
+                        st.altair_chart(sec_ov_chart, width="stretch")
+
+                with sec_ov_c2:
+                    st.markdown("#### ✨ Unique Stock Contribution")
+                    st.caption("Stocks held **exclusively** by each scheme (not owned by any other selected scheme).")
+                    uniq_df = pd.DataFrame(
+                        [
+                            {
+                                "Scheme": lbl,
+                                "Unique-Only Stocks": cnt,
+                            }
+                            for lbl, cnt in unique_counts.items()
+                        ]
+                    ).sort_values("Unique-Only Stocks", ascending=False)
+                    st.dataframe(
+                        uniq_df,
+                        width="stretch",
+                        hide_index=True,
+                        column_config={
+                            "Unique-Only Stocks": st.column_config.ProgressColumn(
+                                "Unique-Only Stocks",
+                                format="%d",
+                                min_value=0,
+                                max_value=max(1, int(uniq_df["Unique-Only Stocks"].max())),
+                            )
+                        },
+                    )
