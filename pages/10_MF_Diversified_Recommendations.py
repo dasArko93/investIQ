@@ -108,6 +108,33 @@ st.markdown(
         border-left: 4px solid #10b981; padding-left: 12px;
         margin: 18px 0 12px 0;
     }
+    .guide-box {
+        background: rgba(255, 255, 255, 0.72);
+        border: 1px solid rgba(99,102,241,0.25);
+        border-radius: 16px;
+        padding: 20px 24px;
+        margin-bottom: 12px;
+        backdrop-filter: blur(12px);
+    }
+    .guide-step {
+        display: flex;
+        align-items: flex-start;
+        margin-bottom: 12px;
+    }
+    .guide-badge {
+        background: #10b981;
+        color: #ffffff;
+        font-weight: 800;
+        border-radius: 50%;
+        width: 26px;
+        height: 26px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 0.85rem;
+        margin-right: 12px;
+        flex-shrink: 0;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -129,6 +156,57 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+# ─────────────────────────────────────────────────────────────────────────────
+# User Guide Expander
+# ─────────────────────────────────────────────────────────────────────────────
+with st.expander("📖 User Guide: How Diversified MF Recommendations Work", expanded=False):
+    rec_guide_html = """<div class="guide-box">
+<h3 style="margin-top:0; color:#047857; font-size:1.2rem;">🧩 Step-by-Step Guide to Building a Low-Overlap Mutual Fund Portfolio</h3>
+
+<div class="guide-step">
+<div class="guide-badge">1</div>
+<div>
+<strong>Choose Your Target Categories &amp; Portfolio Size:</strong><br/>
+Select the SEBI categories you want in your mutual fund basket (default: <strong>Large-Cap, Mid-Cap, Small-Cap, Flexi-Cap, Value/Contra</strong>) and how many schemes per category (<code>1</code> is ideal for maximum diversification). Optionally keep <strong>Avoid Duplicate AMCs</strong> checked to spread fund-house risk.
+</div>
+</div>
+
+<div class="guide-step">
+<div class="guide-badge">2</div>
+<div>
+<strong>Tune Your Diversification Controls:</strong>
+<ul style="margin:6px 0 0 16px; padding:0; line-height:1.5;">
+<li><strong>Max Allowed Pairwise Overlap Ceiling (%):</strong> Any candidate scheme whose portfolio weight overlap (<code>&sum; min(w<sub>A</sub>, w<sub>B</sub>)</code>) exceeds this limit against any already-selected fund is skipped in favor of a lower-overlap alternative. (Default: <code>20%</code>; tighten to <code>10–15%</code> for strict diversification.)</li>
+<li><strong>Diversification vs. Score Priority:</strong> Balances each fund's 5-stage institutional Funnel Score against its low-overlap score: <code>(1 &minus; &lambda;) &times; Funnel Score + &lambda; &times; (100 &minus; Avg Overlap %)</code>. Default <code>60%</code> prioritizes diversification while keeping top-tier quality.</li>
+</ul>
+</div>
+</div>
+
+<div class="guide-step">
+<div class="guide-badge">3</div>
+<div>
+<strong>Review Your Recommended Basket &amp; Overlap Reduction Proof:</strong><br/>
+Inspect the <strong>Recommended Top Diversified Schemes</strong> table (with Category Rank, Funnel Score, AUM, TER %, Avg/Max Overlap %, and Selection Rationale). The green impact banner compares your optimized basket against a <em>Naive Top-1 by Score</em> basket to show the exact overlap percentage points eliminated.
+</div>
+</div>
+
+<div class="guide-step">
+<div class="guide-badge">4</div>
+<div>
+<strong>Verify Using the 3 Audit Tabs:</strong>
+<ul style="margin:6px 0 0 16px; padding:0; line-height:1.5;">
+<li><strong>🔥 Pairwise Overlap Matrix &amp; Proof:</strong> Heatmap confirming every fund pair stays green/low-overlap.</li>
+<li><strong>🧩 Combined Portfolio Exposure:</strong> Inspect combined sector allocation, SEBI Market Cap Tier split, and any remaining overlapping stocks across the basket.</li>
+<li><strong>🔍 Optimization Audit (Swapped-Out Funds):</strong> Full transparency into every #1-ranked fund that was skipped due to heavy stock overlap or duplicate AMC, and which lower-overlap scheme replaced it.</li>
+</ul>
+</div>
+</div>
+</div>"""
+    if hasattr(st, "html"):
+        st.html(rec_guide_html)
+    else:
+        st.markdown(rec_guide_html, unsafe_allow_html=True)
 
 available_snaps = _cached_snapshots()
 if not available_snaps:
