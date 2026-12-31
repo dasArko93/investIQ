@@ -62,10 +62,13 @@ def _cached_core_datasets(snapshot_month: str, cats_key: tuple):
     delt_df = MFConsensusEngine.get_temporal_deltas(
         t0_month=snapshot_month,
         category_filter=cat_filter,
+        df_t0=cons_df,
     )
     g_data = MFConsensusEngine.get_portfolio_gap_analysis(
         snapshot_month=snapshot_month,
         category_filter=cat_filter,
+        consensus_df=cons_df,
+        deltas_df=delt_df,
     )
     actions = MFConsensusEngine.get_next_best_actions(
         snapshot_month=snapshot_month,
@@ -370,8 +373,13 @@ Inspect the visual tapered funnel inside <em>🔻 Inspect Top-N Mutual Fund Scre
 <div class="guide-step">
 <div class="guide-badge">7</div>
 <div>
-<strong>Tab 5 — 🔀 Scheme Overlap Analyzer:</strong><br/>
-Compare any 2 or more mutual fund schemes (e.g., X, Y, Z) either by <strong>manual multi-select</strong> or by <strong>uploading a scheme list file</strong> (<code>.csv</code>, <code>.xlsx</code>, <code>.txt</code> — ignores line 1 header, reads row 2 onwards) to inspect pairwise weight overlap %, common holdings across all/partial schemes, unique stock contributions, and sector-level overlap.
+<strong>Tab 5 — 🔀 Scheme Overlap Analyzer (Manual Selection or File Upload):</strong><br/>
+Compare any 2 or more mutual fund schemes (e.g., X, Y, Z) to uncover hidden stock &amp; sector duplication:
+<ul style="margin:6px 0 0 16px; padding:0; line-height:1.5;">
+<li><strong>Option A — Manual Multi-Select:</strong> Optionally narrow by Category or AMC, then pick 2+ schemes across any categories.</li>
+<li><strong>Option B — Upload Scheme List File:</strong> Upload a <code>.csv</code>, <code>.xlsx</code>/<code>.xls</code>, or <code>.txt</code> list of schemes. <strong>Line 1 is automatically ignored (header row)</strong> and schemes are read from <strong>row 2 onwards</strong>, fuzzy-matched against disclosed schemes with a Match Audit table, and editable before analysis.</li>
+<li><strong>Interpreting Overlap:</strong> Pairwise Weight Overlap % = <code>&sum; min(w<sub>A</sub>, w<sub>B</sub>)</code> across shared ISINs. <strong>&lt;15%</strong> = High Diversification, <strong>15–30%</strong> = Moderate, <strong>&gt;30%</strong> = High Overlap (consider swapping one fund using <em>🧩 MF Diversified Picks</em> in the sidebar).</li>
+</ul>
 </div>
 </div>
 
@@ -515,10 +523,11 @@ if not available_snaps:
 # Fetch Core Engine Datasets (Cached · Unified Global Snapshot + Category Filter)
 # ─────────────────────────────────────────────────────────────────────────────
 _global_cats_key = tuple(sorted(selected_categories))
-consensus_df, deltas_df, gap_data, nba_actions = _cached_core_datasets(
-    selected_snapshot,
-    _global_cats_key,
-)
+with st.spinner("⏳ Loading institutional consensus, monthly fund flows & portfolio analytics..."):
+    consensus_df, deltas_df, gap_data, nba_actions = _cached_core_datasets(
+        selected_snapshot,
+        _global_cats_key,
+    )
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Executive KPI Banner Strip
@@ -1558,6 +1567,24 @@ with tab_overlap:
         "Compare 2 or more mutual fund schemes (e.g., X, Y, Z) to inspect exact stock-level overlap, "
         "pairwise portfolio weight overlap %, common vs. unique holdings, and sector duplication."
     )
+
+    with st.expander("📖 Quick Guide: How to Use the Scheme Overlap Analyzer", expanded=False):
+        st.markdown(
+            """
+            **Step 1 — Pick Schemes (2 Ways):**
+            - **🔍 Select Schemes Manually:** Optionally filter by SEBI Category or AMC, then pick 2 or more schemes (cross-category comparisons like *Large-Cap + Flexi-Cap + Mid-Cap* are supported).
+            - **📤 Upload Scheme List File:** Upload a `.csv`, `.xlsx`/`.xls`, or `.txt` file containing your mutual fund list. **Line 1 is automatically ignored as the header**, and scheme names are read from **row 2 onwards**. Review the Match Audit table and fine-tune matched schemes if needed.
+
+            **Step 2 — Read Your Overlap & Diversification Signals:**
+            - **Pairwise Weight Overlap %** = `∑ min(Weight in Fund A, Weight in Fund B)` across shared stock ISINs.
+              - 🟢 **< 15%**: High Diversification (distinct portfolios)
+              - 🟡 **15% – 30%**: Moderate Overlap (acceptable for core + flexi pairings)
+              - 🔴 **> 30%**: High Overlap (redundant holdings — consider swapping one fund via **🧩 MF Diversified Picks**)
+            - **Diversification Score (0–100)**: `100 − Avg Pairwise Overlap %` (higher is better).
+            - **Overlapping Stocks Table**: Filter by *Common to ALL Schemes* (`X ∩ Y ∩ Z`), *Shared by ≥2*, or *Unique to 1 Scheme*, and export to CSV.
+            - **Sector Comparison & Unique Contribution**: Spot hidden sector concentration even when individual stock tickers differ.
+            """
+        )
 
     all_disclosed_df = _cached_disclosed_schemes(selected_snapshot)
 
